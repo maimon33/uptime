@@ -234,6 +234,8 @@ _PUBLIC_DEMO_SCREENSHOTS = [
 _cached_admin_key = None
 _build_info_cache = None
 _cognito_access_token_cache = {}
+_status_page_cache = (0.0, None)
+STATUS_PAGE_CACHE_SECONDS = 30
 AUDIT_RETENTION_DAYS = 30
 HISTORY_SUMMARY_PARTITION_KEY = "__history_summary__"
 
@@ -258,7 +260,7 @@ def handler(event, context):
             return _cors_ok()
 
         if path in ("/", "/status"):
-            return _serve_status_page()
+            return _cached_status_page()
 
         if path == "/history":
             return _serve_history_page(event)
@@ -3175,6 +3177,16 @@ def _maintenance_state(settings: dict) -> dict:
 
 
 # ── Public status page ────────────────────────────────────────────────────────
+
+def _cached_status_page() -> dict:
+    global _status_page_cache
+    expires_at, response = _status_page_cache
+    if response is not None and expires_at > time.time():
+        return response
+    response = _serve_status_page()
+    _status_page_cache = (time.time() + STATUS_PAGE_CACHE_SECONDS, response)
+    return response
+
 
 def _serve_status_page() -> dict:
     db = _db()

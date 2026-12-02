@@ -49,8 +49,17 @@ Parameters:
       - 'true'
       - 'false'
     Description: Enable the optional public /demo product explanation page. Leave false for normal deployments.
+  ManagementReservedConcurrency:
+    Type: Number
+    Default: 5
+    MinValue: 0
+    Description: Reserved concurrency for the management Lambda, capping public traffic cost and load. Set 0 to leave it unreserved (needed when the account concurrency quota is 10).
 
 Conditions:
+  HasManagementReservedConcurrency: !Not
+    - !Equals
+      - !Ref ManagementReservedConcurrency
+      - '0'
   HasProvidedAdminApiKey: !Not
     - !Equals
       - !Ref AdminApiKey
@@ -358,6 +367,10 @@ Resources:
       Role: !GetAtt ManagementRole.Arn
       Timeout: 300
       MemorySize: 256
+      ReservedConcurrentExecutions: !If
+        - HasManagementReservedConcurrency
+        - !Ref ManagementReservedConcurrency
+        - !Ref AWS::NoValue
       Code:
         # Region-matched artifact bucket selected from the mapping above.
         S3Bucket: !FindInMap
