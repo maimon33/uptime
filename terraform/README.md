@@ -1,6 +1,8 @@
 # Terraform Deployment
 
-Terraform is the repo-driven deployment path for this project.
+> **Unmaintained.** This Terraform config has drifted from the CloudFormation
+> stack (for example it stores the admin key in SSM instead of Secrets Manager).
+> CloudFormation (`cloudformation/uptime-bootstrap.yaml`) is the supported path.
 
 ## What It Creates
 

@@ -8,7 +8,7 @@ ALLOWED_EMAIL_DOMAIN="${4:-}"
 MFA_MODE="${5:-OPTIONAL}"
 ADMIN_ALLOWED_IP_CIDRS="${6:-}"
 
-TEMPLATE_URL="https://www.maimons.dev.s3.amazonaws.com/uptime/cloudformation/uptime-bootstrap.yaml"
+TEMPLATE_URL="https://s3.eu-west-1.amazonaws.com/www.maimons.dev/uptime/cloudformation/uptime-bootstrap.yaml"
 
 usage() {
   cat <<EOF
