@@ -49,7 +49,7 @@ terraform output -raw admin_key
 
 Then:
 
-1. Open the admin UI with `?key=<admin_key>`
+1. Open the admin UI and sign in with the admin key
 2. Add your first host
 3. Add worker regions from the Regions tab
 

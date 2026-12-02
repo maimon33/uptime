@@ -398,7 +398,6 @@ def _log_request(event: dict, method: str, path: str) -> None:
         user_agent=headers.get("user-agent") or headers.get("User-Agent"),
         host=headers.get("host") or headers.get("Host"),
         has_authorization=bool(headers.get("authorization") or headers.get("Authorization")),
-        raw_query=event.get("rawQueryString", ""),
     )
 
 
@@ -569,8 +568,7 @@ def _extract_bearer_token(event: dict) -> str:
     auth = headers.get("authorization") or headers.get("Authorization") or ""
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    qs = event.get("rawQueryString") or ""
-    return (parse_qs(qs).get("key", [""])[0] or "").strip()
+    return ""
 
 
 def _matches_admin_key(token: str) -> bool:
@@ -5657,7 +5655,6 @@ let COGNITO_CHALLENGE = '';
 let COGNITO_SESSION = '';
 let COGNITO_USERNAME = '';
 let ACCOUNT_CACHE = null;
-const queryKey = new URLSearchParams(location.search).get('key') || '';
 let REGIONS_CACHE = [];
 let HOSTS_CACHE = [];
 let SELECTED_HOST_ID = '';
@@ -5665,12 +5662,6 @@ let MODAL_TARGET_REGIONS = [];
 let MODAL_REGION_SCOPE = 'all';
 const RECOMMENDED_MONITOR_TIERS = {json.dumps(RECOMMENDED_MONITOR_TIERS)};
 const CLOUDFRONT_PLAN_COSTS = {json.dumps(_CLOUDFRONT_PLAN_COSTS)};
-if (queryKey) {{
-  KEY = queryKey;
-  sessionStorage.setItem('uptime_admin_key', KEY);
-  history.replaceState(null, '', location.pathname);
-}}
-
 function api(path, opts={{}}) {{
   const authToken = COGNITO_TOKEN || KEY;
   return fetch(path, {{

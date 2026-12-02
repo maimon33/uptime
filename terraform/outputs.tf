@@ -4,7 +4,7 @@ output "status_page_url" {
 }
 
 output "admin_url" {
-  description = "Admin UI URL. Append ?key=<admin_key> in your browser."
+  description = "Admin UI URL. Enter the admin key on the sign-in screen."
   value       = var.custom_domain != "" ? "https://${var.custom_domain}/admin" : "${aws_lambda_function_url.management.function_url}admin"
 }
 
@@ -14,7 +14,7 @@ output "management_lambda_url" {
 }
 
 output "admin_key" {
-  description = "Admin API key. Keep secret. Use as Bearer token or ?key= param."
+  description = "Admin API key. Keep secret. Use as Bearer token."
   value       = local.admin_key
   sensitive   = true
 }
@@ -43,7 +43,8 @@ output "next_steps" {
   description = "What to do after apply."
   value       = <<-EOT
     1. Open admin UI:
-       ${var.custom_domain != "" ? "https://${var.custom_domain}/admin" : "${aws_lambda_function_url.management.function_url}admin"}?key=$(terraform output -raw admin_key)
+       ${var.custom_domain != "" ? "https://${var.custom_domain}/admin" : "${aws_lambda_function_url.management.function_url}admin"}
+       and sign in with: terraform output -raw admin_key
 
     2. Add your first host in the Hosts tab.
 
