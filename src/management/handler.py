@@ -1425,7 +1425,8 @@ def _apply_aggregate_updates(db, hosts: list[dict], result_rows: list[dict], run
             continue
         region_statuses = _build_region_statuses(host_results)
         aggregate_status = _aggregate_status(host_results)
-        avg_latency = round(sum(r.get("latency_ms", 0) for r in host_results) / len(host_results)) if host_results else None
+        ok_results = [r for r in host_results if r.get("status") != "down"]
+        avg_latency = round(sum(r.get("latency_ms", 0) for r in ok_results) / len(ok_results)) if ok_results else None
         prev_status = host.get("current_status", "unknown")
 
         alert_threshold = max(1, int(host.get("alert_after_consecutive_failures") or 2))
@@ -1465,7 +1466,7 @@ def _apply_aggregate_updates(db, hosts: list[dict], result_rows: list[dict], run
         )
 
         if host.get("alert_enabled") and host.get("alert_sns_arn"):
-            if aggregate_status == "down" and consecutive_down >= alert_threshold and prev_status not in ("down", "unknown"):
+            if aggregate_status == "down" and consecutive_down >= alert_threshold and prev_status != "down":
                 _send_alert(host, host_results, "DOWN")
             elif aggregate_status == "up" and prev_status == "down":
                 _send_alert(host, host_results, "RECOVERED")
@@ -1489,9 +1490,10 @@ def _aggregate_status(host_results: list[dict]) -> str:
     if not host_results:
         return "unknown"
     statuses = [row.get("status", "unknown") for row in host_results]
-    if "down" in statuses:
+    down_count = statuses.count("down")
+    if down_count * 2 > len(statuses):
         return "down"
-    if "degraded" in statuses:
+    if down_count or "degraded" in statuses:
         return "degraded"
     if all(status == "up" for status in statuses):
         return "up"
