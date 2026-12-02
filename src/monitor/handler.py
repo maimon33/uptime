@@ -47,11 +47,15 @@ def handler(event, context):
 
     db = _get_dynamodb()
     hosts_table = db.Table(HOSTS_TABLE)
-    resp = hosts_table.scan(
-        FilterExpression="enabled = :t AND host_id <> :s AND NOT begins_with(host_id, :r)",
-        ExpressionAttributeValues={":t": True, ":s": "__settings__", ":r": "__region__"},
-    )
+    scan_kwargs = {
+        "FilterExpression": "enabled = :t AND host_id <> :s AND NOT begins_with(host_id, :r)",
+        "ExpressionAttributeValues": {":t": True, ":s": "__settings__", ":r": "__region__"},
+    }
+    resp = hosts_table.scan(**scan_kwargs)
     enabled_hosts = resp.get("Items", [])
+    while "LastEvaluatedKey" in resp:
+        resp = hosts_table.scan(ExclusiveStartKey=resp["LastEvaluatedKey"], **scan_kwargs)
+        enabled_hosts.extend(resp.get("Items", []))
     if target_host_id:
         enabled_hosts = [host for host in enabled_hosts if host.get("host_id") == target_host_id]
     region_hosts = [host for host in enabled_hosts if _host_runs_in_region(host, MONITOR_REGION)]
@@ -258,6 +262,8 @@ def _check_http(host: dict) -> dict:
             return out
     except urllib.error.HTTPError as exc:
         latency_ms = round((time.monotonic() - start) * 1000)
+        if exc.code == expected_code:
+            return {"status": "up", "status_code": exc.code, "latency_ms": latency_ms}
         return {"status": "down", "status_code": exc.code, "latency_ms": latency_ms, "error": str(exc)}
     except Exception as exc:
         latency_ms = round((time.monotonic() - start) * 1000)
