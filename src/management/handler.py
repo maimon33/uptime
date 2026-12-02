@@ -299,14 +299,6 @@ def handler(event, context):
         tb = traceback.format_exc()
         request_id = getattr(context, "aws_request_id", None)
         _log("error", "handler_exception", method=method, path=path, request_id=request_id, error=str(exc), traceback=tb)
-        if isinstance(event, dict) and path.startswith("/api/"):
-            return _json(500, {
-                "error": "Internal server error",
-                "detail": str(exc),
-                "request_id": request_id,
-                "path": path,
-                "traceback": tb,
-            })
         return _json(500, {"error": "Internal server error", "request_id": request_id})
 
 
