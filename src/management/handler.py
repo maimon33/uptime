@@ -1470,7 +1470,7 @@ def _apply_aggregate_updates(db, hosts: list[dict], result_rows: list[dict], run
         if host.get("alert_enabled") and host.get("alert_sns_arn"):
             if aggregate_status == "down" and consecutive_down >= alert_threshold and prev_status != "down":
                 _send_alert(host, host_results, "DOWN")
-            elif aggregate_status == "up" and prev_status == "down":
+            elif aggregate_status in ("up", "degraded") and prev_status == "down":
                 _send_alert(host, host_results, "RECOVERED")
 
 

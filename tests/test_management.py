@@ -52,6 +52,19 @@ def test_unknown_to_down_alerts(mgmt):
     assert send_alert.call_args.args[2] == "DOWN"
 
 
+
+def test_down_to_degraded_sends_recovered(mgmt):
+    host = {
+        "host_id": "h1",
+        "name": "h1",
+        "current_status": "down",
+        "alert_enabled": True,
+        "alert_sns_arn": "arn:aws:sns:us-east-1:123456789012:t",
+    }
+    _, send_alert = _apply(mgmt, host, _rows("down", "up"))
+    send_alert.assert_called_once()
+    assert send_alert.call_args.args[2] == "RECOVERED"
+
 def test_average_latency_excludes_failed_checks(mgmt):
     rows = _rows("up", "up", "down")
     rows[0]["latency_ms"] = 100
