@@ -394,33 +394,11 @@ def _log_request(event: dict, method: str, path: str) -> None:
 
 
 def _client_ip(event: dict) -> str:
-    headers = event.get("headers") or {}
-    cloudfront_viewer_address = headers.get("cloudfront-viewer-address") or headers.get("CloudFront-Viewer-Address") or ""
-    if cloudfront_viewer_address:
-        return cloudfront_viewer_address.split(",")[0].split(":")[0].strip()
-    forwarded_for = headers.get("x-forwarded-for") or headers.get("X-Forwarded-For") or ""
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
     return (((event.get("requestContext") or {}).get("http") or {}).get("sourceIp") or "").strip()
-
-
-def _request_via_cloudfront(event: dict) -> bool:
-    headers = event.get("headers") or {}
-    via = str(headers.get("via") or headers.get("Via") or "").lower()
-    return bool(
-        headers.get("x-amz-cf-id")
-        or headers.get("X-Amz-Cf-Id")
-        or headers.get("cloudfront-viewer-address")
-        or headers.get("CloudFront-Viewer-Address")
-        or "cloudfront" in via
-    )
 
 
 def _admin_ip_allowed(event: dict) -> bool:
     if not ADMIN_ALLOWED_IP_CIDRS:
-        return True
-    if _request_via_cloudfront(event):
-        _log("info", "admin_ip_allowlist_skipped_cloudfront", path=(event.get("rawPath") or "/"), client_ip=_client_ip(event))
         return True
     client_ip = _client_ip(event)
     if not client_ip:
