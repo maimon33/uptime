@@ -1,6 +1,8 @@
 # Terraform Deployment
 
-Terraform is the repo-driven deployment path for this project.
+> **Unmaintained.** This Terraform config has drifted from the CloudFormation
+> stack (for example it stores the admin key in SSM instead of Secrets Manager).
+> CloudFormation (`cloudformation/uptime-bootstrap.yaml`) is the supported path.
 
 ## What It Creates
 
@@ -49,7 +51,7 @@ terraform output -raw admin_key
 
 Then:
 
-1. Open the admin UI with `?key=<admin_key>`
+1. Open the admin UI and sign in with the admin key
 2. Add your first host
 3. Add worker regions from the Regions tab
 

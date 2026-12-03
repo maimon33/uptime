@@ -136,21 +136,11 @@ def _ensure_monitor_role() -> str:
                     "Sid": "DynamoDB",
                     "Effect": "Allow",
                     # Cross-region: monitors write to DynamoDB in the home region over HTTPS.
-                    "Action": [
-                        "dynamodb:GetItem", "dynamodb:PutItem",
-                        "dynamodb:UpdateItem", "dynamodb:Scan",
-                    ],
+                    "Action": ["dynamodb:PutItem", "dynamodb:Scan"],
                     "Resource": [
                         f"arn:aws:dynamodb:{HOME_REGION}:{acct}:table/{HOSTS_TABLE}",
                         f"arn:aws:dynamodb:{HOME_REGION}:{acct}:table/{CHECKS_TABLE}",
                     ],
-                },
-                {
-                    "Sid": "SNS",
-                    "Effect": "Allow",
-                    # Monitors publish to per-host SNS topics (user-specified ARNs).
-                    "Action": ["sns:Publish"],
-                    "Resource": f"arn:aws:sns:{HOME_REGION}:{acct}:*",
                 },
             ],
         }),

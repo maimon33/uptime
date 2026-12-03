@@ -234,6 +234,8 @@ _PUBLIC_DEMO_SCREENSHOTS = [
 _cached_admin_key = None
 _build_info_cache = None
 _cognito_access_token_cache = {}
+_status_page_cache = (0.0, None)
+STATUS_PAGE_CACHE_SECONDS = 30
 AUDIT_RETENTION_DAYS = 30
 HISTORY_SUMMARY_PARTITION_KEY = "__history_summary__"
 
@@ -258,7 +260,7 @@ def handler(event, context):
             return _cors_ok()
 
         if path in ("/", "/status"):
-            return _serve_status_page()
+            return _cached_status_page()
 
         if path == "/history":
             return _serve_history_page(event)
@@ -299,14 +301,6 @@ def handler(event, context):
         tb = traceback.format_exc()
         request_id = getattr(context, "aws_request_id", None)
         _log("error", "handler_exception", method=method, path=path, request_id=request_id, error=str(exc), traceback=tb)
-        if isinstance(event, dict) and path.startswith("/api/"):
-            return _json(500, {
-                "error": "Internal server error",
-                "detail": str(exc),
-                "request_id": request_id,
-                "path": path,
-                "traceback": tb,
-            })
         return _json(500, {"error": "Internal server error", "request_id": request_id})
 
 
@@ -398,38 +392,15 @@ def _log_request(event: dict, method: str, path: str) -> None:
         user_agent=headers.get("user-agent") or headers.get("User-Agent"),
         host=headers.get("host") or headers.get("Host"),
         has_authorization=bool(headers.get("authorization") or headers.get("Authorization")),
-        raw_query=event.get("rawQueryString", ""),
     )
 
 
 def _client_ip(event: dict) -> str:
-    headers = event.get("headers") or {}
-    cloudfront_viewer_address = headers.get("cloudfront-viewer-address") or headers.get("CloudFront-Viewer-Address") or ""
-    if cloudfront_viewer_address:
-        return cloudfront_viewer_address.split(",")[0].split(":")[0].strip()
-    forwarded_for = headers.get("x-forwarded-for") or headers.get("X-Forwarded-For") or ""
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
     return (((event.get("requestContext") or {}).get("http") or {}).get("sourceIp") or "").strip()
-
-
-def _request_via_cloudfront(event: dict) -> bool:
-    headers = event.get("headers") or {}
-    via = str(headers.get("via") or headers.get("Via") or "").lower()
-    return bool(
-        headers.get("x-amz-cf-id")
-        or headers.get("X-Amz-Cf-Id")
-        or headers.get("cloudfront-viewer-address")
-        or headers.get("CloudFront-Viewer-Address")
-        or "cloudfront" in via
-    )
 
 
 def _admin_ip_allowed(event: dict) -> bool:
     if not ADMIN_ALLOWED_IP_CIDRS:
-        return True
-    if _request_via_cloudfront(event):
-        _log("info", "admin_ip_allowlist_skipped_cloudfront", path=(event.get("rawPath") or "/"), client_ip=_client_ip(event))
         return True
     client_ip = _client_ip(event)
     if not client_ip:
@@ -569,8 +540,7 @@ def _extract_bearer_token(event: dict) -> str:
     auth = headers.get("authorization") or headers.get("Authorization") or ""
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    qs = event.get("rawQueryString") or ""
-    return (parse_qs(qs).get("key", [""])[0] or "").strip()
+    return ""
 
 
 def _matches_admin_key(token: str) -> bool:
@@ -1457,7 +1427,8 @@ def _apply_aggregate_updates(db, hosts: list[dict], result_rows: list[dict], run
             continue
         region_statuses = _build_region_statuses(host_results)
         aggregate_status = _aggregate_status(host_results)
-        avg_latency = round(sum(r.get("latency_ms", 0) for r in host_results) / len(host_results)) if host_results else None
+        ok_results = [r for r in host_results if r.get("status") != "down"]
+        avg_latency = round(sum(r.get("latency_ms", 0) for r in ok_results) / len(ok_results)) if ok_results else None
         prev_status = host.get("current_status", "unknown")
 
         alert_threshold = max(1, int(host.get("alert_after_consecutive_failures") or 2))
@@ -1497,9 +1468,9 @@ def _apply_aggregate_updates(db, hosts: list[dict], result_rows: list[dict], run
         )
 
         if host.get("alert_enabled") and host.get("alert_sns_arn"):
-            if aggregate_status == "down" and consecutive_down >= alert_threshold and prev_status not in ("down", "unknown"):
+            if aggregate_status == "down" and consecutive_down >= alert_threshold and prev_status != "down":
                 _send_alert(host, host_results, "DOWN")
-            elif aggregate_status == "up" and prev_status == "down":
+            elif aggregate_status in ("up", "degraded") and prev_status == "down":
                 _send_alert(host, host_results, "RECOVERED")
 
 
@@ -1521,9 +1492,10 @@ def _aggregate_status(host_results: list[dict]) -> str:
     if not host_results:
         return "unknown"
     statuses = [row.get("status", "unknown") for row in host_results]
-    if "down" in statuses:
+    down_count = statuses.count("down")
+    if down_count * 2 > len(statuses):
         return "down"
-    if "degraded" in statuses:
+    if down_count or "degraded" in statuses:
         return "degraded"
     if all(status == "up" for status in statuses):
         return "up"
@@ -3205,6 +3177,16 @@ def _maintenance_state(settings: dict) -> dict:
 
 
 # ── Public status page ────────────────────────────────────────────────────────
+
+def _cached_status_page() -> dict:
+    global _status_page_cache
+    expires_at, response = _status_page_cache
+    if response is not None and expires_at > time.time():
+        return response
+    response = _serve_status_page()
+    _status_page_cache = (time.time() + STATUS_PAGE_CACHE_SECONDS, response)
+    return response
+
 
 def _serve_status_page() -> dict:
     db = _db()
@@ -5657,7 +5639,6 @@ let COGNITO_CHALLENGE = '';
 let COGNITO_SESSION = '';
 let COGNITO_USERNAME = '';
 let ACCOUNT_CACHE = null;
-const queryKey = new URLSearchParams(location.search).get('key') || '';
 let REGIONS_CACHE = [];
 let HOSTS_CACHE = [];
 let SELECTED_HOST_ID = '';
@@ -5665,12 +5646,6 @@ let MODAL_TARGET_REGIONS = [];
 let MODAL_REGION_SCOPE = 'all';
 const RECOMMENDED_MONITOR_TIERS = {json.dumps(RECOMMENDED_MONITOR_TIERS)};
 const CLOUDFRONT_PLAN_COSTS = {json.dumps(_CLOUDFRONT_PLAN_COSTS)};
-if (queryKey) {{
-  KEY = queryKey;
-  sessionStorage.setItem('uptime_admin_key', KEY);
-  history.replaceState(null, '', location.pathname);
-}}
-
 function api(path, opts={{}}) {{
   const authToken = COGNITO_TOKEN || KEY;
   return fetch(path, {{

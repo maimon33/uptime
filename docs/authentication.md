@@ -192,7 +192,7 @@ Password-only with IP allowlist:
 aws cloudformation deploy \
   --region eu-central-1 \
   --stack-name uptime \
-  --template-url https://www.maimons.dev.s3.amazonaws.com/uptime/cloudformation/uptime-bootstrap.yaml \
+  --template-url https://s3.eu-west-1.amazonaws.com/www.maimons.dev/uptime/cloudformation/uptime-bootstrap.yaml \
   --capabilities CAPABILITY_NAMED_IAM \
   --parameter-overrides \
     AdminAuthMode=password \
@@ -205,7 +205,7 @@ Cognito-prepared deployment:
 aws cloudformation deploy \
   --region eu-central-1 \
   --stack-name uptime \
-  --template-url https://www.maimons.dev.s3.amazonaws.com/uptime/cloudformation/uptime-bootstrap.yaml \
+  --template-url https://s3.eu-west-1.amazonaws.com/www.maimons.dev/uptime/cloudformation/uptime-bootstrap.yaml \
   --capabilities CAPABILITY_NAMED_IAM \
   --parameter-overrides \
     AdminAuthMode=cognito \

@@ -41,14 +41,18 @@ bootstrap path.
 
 ## Deployment Options
 
-- CloudFormation: the main one-click install path
-- Terraform: repo-driven alternative for infra work
+- CloudFormation: the supported install path
+- Terraform: unmaintained and drifted from CloudFormation (for example it
+  stores the admin key in SSM instead of Secrets Manager); not recommended.
   Terraform setup lives in [terraform/README.md](/Users/assi/Work/repos/maimon33/uptime/terraform/README.md)
 - SAR: good future packaging layer on top of the CloudFormation flow
 
 ## CloudFormation
 
-The official public bootstrap template is hosted from `www.maimons.dev`.
+The official public bootstrap template is hosted in the `www.maimons.dev`
+bucket (`eu-west-1`). Use the path-style URL below; the virtual-hosted
+`www.maimons.dev.s3.amazonaws.com` form fails TLS because the bucket name
+contains dots. The object must be publicly readable for these links to work.
 Official home regions currently supported by the artifact mapping:
 
 - `us-east-1`
@@ -59,7 +63,7 @@ Official home regions currently supported by the artifact mapping:
 One-click console link:
 
 ```text
-https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quickcreate?templateURL=https://www.maimons.dev.s3.amazonaws.com/uptime/cloudformation/uptime-bootstrap.yaml
+https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quickcreate?templateURL=https://s3.eu-west-1.amazonaws.com/www.maimons.dev/uptime/cloudformation/uptime-bootstrap.yaml
 ```
 
 CLI:
@@ -68,7 +72,7 @@ CLI:
 aws cloudformation deploy \
   --region us-east-1 \
   --stack-name uptime \
-  --template-url https://www.maimons.dev.s3.amazonaws.com/uptime/cloudformation/uptime-bootstrap.yaml \
+  --template-url https://s3.eu-west-1.amazonaws.com/www.maimons.dev/uptime/cloudformation/uptime-bootstrap.yaml \
   --capabilities CAPABILITY_NAMED_IAM
 ```
 
