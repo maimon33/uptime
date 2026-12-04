@@ -25,6 +25,11 @@ Parameters:
     Type: String
     Default: ''
     Description: Optional comma-separated IPv4/IPv6 CIDRs allowed to access /admin and /api. Leave blank to allow any IP. Useful as a hardening step for password-only mode.
+  CloudflareOriginSecret:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional shared secret that a Cloudflare Transform Rule sends in the X-Origin-Secret header. When set, /admin and /api only accept requests from Cloudflare IPs carrying this header, and Cloudflare Access is the admin login. Leave blank to disable.
   CognitoManagedDomainPrefix:
     Type: String
     Default: ''
@@ -386,6 +391,7 @@ Resources:
           ADMIN_KEY_SECRET: !Ref AdminKeySecret
           ADMIN_AUTH_MODE: !Ref AdminAuthMode
           ADMIN_ALLOWED_IP_CIDRS: !Ref AdminAllowedIpCidrs
+          CLOUDFLARE_ORIGIN_SECRET: !Ref CloudflareOriginSecret
           COGNITO_USER_POOL_ID: !If
             - UseCognitoAuth
             - !Ref AdminUserPool

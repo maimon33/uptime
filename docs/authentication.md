@@ -148,6 +148,50 @@ After that:
 
 If you set `CognitoAllowedEmailDomain`, the user email must match that domain.
 
+## Option 3: Cloudflare Access
+
+Put the Lambda Function URL behind a proxied Cloudflare hostname and let Cloudflare Access be the admin login.
+
+How the Lambda enforces it when `CloudflareOriginSecret` is set:
+
+- `/admin` and `/api/*` return 403 unless the connecting IP is a Cloudflare IP (list fetched from `https://api.cloudflare.com/client/v4/ips` on cold start, with a built-in fallback) **and** the `X-Origin-Secret` header matches the secret.
+- Requests that pass are treated as signed in; the admin UI skips the token prompt. The admin token no longer works on the raw Function URL.
+- `AdminAllowedIpCidrs`, if set, is checked against `CF-Connecting-IP` (the real visitor IP).
+- `/` and `/history` stay public.
+
+The secret header proves the request went through *your* zone. A Cloudflare IP alone does not: any Cloudflare customer can proxy to your Function URL.
+
+### Setup
+
+Do the Cloudflare steps first. Until the secret is set on the stack, nothing changes.
+
+1. Generate a secret: `openssl rand -hex 32`.
+2. DNS: point the hostname (for example `uptime.maimons.dev`) at the Function URL host (`<id>.lambda-url.<region>.on.aws`) as a **proxied** CNAME. SSL/TLS mode: Full (strict).
+3. Rules > Origin Rules: for that hostname, override the **Host header** with the Function URL host. Lambda rejects requests whose Host is your custom domain.
+4. Rules > Transform Rules > Modify Request Header: for that hostname, **set** static header `X-Origin-Secret` to the secret.
+5. Zero Trust > Access > Applications > Self-hosted: add `uptime.maimons.dev/admin` and `uptime.maimons.dev/api` with an Allow policy for your email(s) and a login method (one-time PIN, Google, GitHub...).
+6. Check `https://uptime.maimons.dev/admin` shows the Access login, then apply the secret:
+
+```bash
+CF_CLOUDFLARE_ORIGIN_SECRET=<secret> ./scripts/deploy-cf-template.sh eu-central-1
+```
+
+To drop the IP allowlist at the same time, add `CF_ADMIN_ALLOWED_IP_CIDRS=` (empty clears it).
+
+### Recovery
+
+If Cloudflare is down or misconfigured, turn the mode off (admin returns to the admin token on the Function URL):
+
+```bash
+CF_CLOUDFLARE_ORIGIN_SECRET= ./scripts/deploy-cf-template.sh eu-central-1
+```
+
+Rotate the secret by changing the Transform Rule value and redeploying with the new one; admin is blocked between the two steps.
+
+### Scripts
+
+Scripts calling `/api/*` through Cloudflare need an Access service token (`CF-Access-Client-Id` / `CF-Access-Client-Secret` headers) allowed by a Service Auth policy.
+
 ## Choosing Between Them
 
 Choose `password` if:
@@ -173,6 +217,7 @@ Relevant parameters in `cloudformation/uptime-bootstrap.yaml`:
 - `CognitoManagedDomainPrefix`
 - `CognitoAllowedEmailDomain`
 - `CognitoMfaMode`
+- `CloudflareOriginSecret` (see Option 3)
 
 ### Simple Parameter Guidance
 
