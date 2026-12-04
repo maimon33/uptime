@@ -36,6 +36,12 @@ MONITOR_REGION = os.environ.get("MONITOR_REGION", os.environ.get("AWS_REGION", "
 RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "90"))
 
 MAX_WORKERS = 20
+SSL_CHECK_INTERVAL = timedelta(hours=24)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
 def handler(event, context):
@@ -212,6 +218,7 @@ def _check_and_record(host: dict, run_id: str) -> dict:
         item["error"] = result["error"][:500]
     if result.get("ssl_days_remaining") is not None:
         item["ssl_days_remaining"] = result["ssl_days_remaining"]
+        item["ssl_checked_at"] = result["ssl_checked_at"]
 
     _get_dynamodb().Table(CHECKS_TABLE).put_item(Item=item)
 
@@ -226,6 +233,7 @@ def _check_and_record(host: dict, run_id: str) -> dict:
         "status_code": result.get("status_code"),
         "error": result.get("error"),
         "ssl_days_remaining": result.get("ssl_days_remaining"),
+        "ssl_checked_at": result.get("ssl_checked_at"),
     }
 
 
@@ -238,13 +246,21 @@ def _check_http(host: dict) -> dict:
     try:
         ctx = ssl.create_default_context()
         req = urllib.request.Request(url, headers={"User-Agent": "UptimeMonitor/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        if 300 <= expected_code < 400:
+            opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ctx))
+            response = opener.open(req, timeout=timeout)
+        else:
+            response = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        with response as resp:
             latency_ms = round((time.monotonic() - start) * 1000)
             status_code = resp.status
 
-            ssl_days = None
+            ssl_days, ssl_checked_at = None, None
             if url.lower().startswith("https://"):
-                ssl_days = _ssl_days_remaining(url)
+                ssl_days, ssl_checked_at = _cached_ssl_days(host)
+                if ssl_checked_at is None:
+                    ssl_days = _ssl_days_remaining(url)
+                    ssl_checked_at = datetime.now(timezone.utc).isoformat()
 
             if status_code == expected_code:
                 status = "up"
@@ -259,6 +275,7 @@ def _check_http(host: dict) -> dict:
             out = {"status": status, "status_code": status_code, "latency_ms": latency_ms}
             if ssl_days is not None:
                 out["ssl_days_remaining"] = ssl_days
+                out["ssl_checked_at"] = ssl_checked_at
             return out
     except urllib.error.HTTPError as exc:
         latency_ms = round((time.monotonic() - start) * 1000)
@@ -289,6 +306,17 @@ def _check_tcp(host: dict) -> dict:
     except Exception as exc:
         latency_ms = round((time.monotonic() - start) * 1000)
         return {"status": "down", "latency_ms": latency_ms, "error": str(exc)}
+
+
+def _cached_ssl_days(host: dict) -> tuple[int | None, str | None]:
+    region_status = (host.get("region_statuses") or {}).get(MONITOR_REGION) or {}
+    checked_at = _parse_timestamp(region_status.get("ssl_checked_at"))
+    days = region_status.get("ssl_days_remaining")
+    if checked_at is None or days is None:
+        return None, None
+    if datetime.now(timezone.utc) - checked_at >= SSL_CHECK_INTERVAL:
+        return None, None
+    return int(days), region_status["ssl_checked_at"]
 
 
 def _ssl_days_remaining(url: str) -> int | None:
