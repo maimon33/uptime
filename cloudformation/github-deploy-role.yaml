@@ -1,0 +1,88 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Role GitHub Actions assumes to deploy uptime code and diff the uptime stack.
+  Only jobs in the repo's "production" environment (limited to main) can assume it.
+  It cannot change IAM or execute stack updates; those stay with humans.
+
+Parameters:
+  GitHubRepo:
+    Type: String
+    Default: maimon33/uptime
+  StackName:
+    Type: String
+    Default: uptime
+  ManagementFunctionName:
+    Type: String
+    Default: uptime-management
+
+Resources:
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: uptime-github-deploy
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepo}:environment:production
+      Policies:
+        - PolicyName: uptime-deploy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Artifacts
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource:
+                  - arn:aws:s3:::www.maimons.dev/uptime/*
+                  - arn:aws:s3:::uptime-artifacts-us-east-1.maimons.dev/*
+                  - arn:aws:s3:::uptime-artifacts-eu-west-1.maimons.dev/*
+                  - arn:aws:s3:::uptime-artifacts-eu-central-1.maimons.dev/*
+                  - arn:aws:s3:::uptime-artifacts-ap-southeast-1.maimons.dev/*
+              - Sid: ArtifactListing
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource:
+                  - arn:aws:s3:::www.maimons.dev
+                  - arn:aws:s3:::uptime-artifacts-us-east-1.maimons.dev
+                  - arn:aws:s3:::uptime-artifacts-eu-west-1.maimons.dev
+                  - arn:aws:s3:::uptime-artifacts-eu-central-1.maimons.dev
+                  - arn:aws:s3:::uptime-artifacts-ap-southeast-1.maimons.dev
+              - Sid: ManagementCode
+                Effect: Allow
+                Action:
+                  - lambda:UpdateFunctionCode
+                  - lambda:GetFunction
+                  - lambda:GetFunctionConfiguration
+                  - lambda:GetFunctionUrlConfig
+                  - lambda:InvokeFunction
+                Resource: !Sub arn:aws:lambda:*:${AWS::AccountId}:function:${ManagementFunctionName}
+              - Sid: StackDiff
+                Effect: Allow
+                Action:
+                  - cloudformation:DescribeStacks
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:DeleteChangeSet
+                Resource: !Sub arn:aws:cloudformation:*:${AWS::AccountId}:stack/${StackName}/*
+              - Sid: DenyStackExecution
+                Effect: Deny
+                Action:
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:UpdateStack
+                  - cloudformation:CreateStack
+                  - cloudformation:DeleteStack
+                Resource: '*'
+
+Outputs:
+  RoleArn:
+    Value: !GetAtt DeployRole.Arn

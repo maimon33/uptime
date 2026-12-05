@@ -249,6 +249,9 @@ def handler(event, context):
             _log("info", "scheduled_event_received", source=event.get("source"), resources=event.get("resources", []))
             return _run_orchestration()
 
+        if isinstance(event, dict) and event.get("action") == "record_stack_diff":
+            return _record_stack_diff(event)
+
         if isinstance(event, dict) and event.get("action"):
             _log("info", "direct_management_action_received", action=event.get("action"))
             return _run_management_action(event)
@@ -1015,6 +1018,16 @@ def _update_settings(body: dict) -> dict:
 
 
 SECRET_SETTINGS = {"notifications_slack_webhook_url", "notifications_webhook_url", "notifications_webhook_secret"}
+
+
+def _record_stack_diff(event: dict) -> dict:
+    item = _load_settings_item()
+    item["stack_pending_changes"] = [str(c) for c in event.get("changes") or []]
+    item["stack_checked_at"] = datetime.now(timezone.utc).isoformat()
+    item["stack_checked_sha"] = str(event.get("sha") or "")
+    _save_settings_item(item)
+    _log("info", "stack_diff_recorded", pending=len(item["stack_pending_changes"]), sha=item["stack_checked_sha"])
+    return {"pending": len(item["stack_pending_changes"])}
 
 
 def _load_settings_item() -> dict:
@@ -4479,6 +4492,7 @@ strong{{color:#f8fafc}}
 </div>
 <div class="main">
 {read_only_banner}
+<div class="tip" id="stack-banner" style="display:none;margin-bottom:16px;background:#3b2f12;border-left-color:#f59e0b;color:#fde68a"></div>
 <div class="hint" style="margin-bottom:16px">Running { _build_stamp(build) } · Function: <strong>{build.get("function_name", "uptime-management")}</strong></div>
 
 <div id="pane-hosts">
@@ -7306,7 +7320,19 @@ async function boot() {{
     const dd = document.getElementById('m-probe-dropdown');
     if (dd && !dd.contains(event.target)) dd.classList.remove('open');
   }});
-  await Promise.all([ensureRegionsLoaded(), loadHosts()]);
+  await Promise.all([ensureRegionsLoaded(), loadHosts(), loadStackBanner()]);
+}}
+
+async function loadStackBanner() {{
+  const s = await api('/api/settings');
+  const changes = (s && s.stack_pending_changes) || [];
+  const el = document.getElementById('stack-banner');
+  if (!changes.length) {{ el.style.display = 'none'; return; }}
+  el.innerHTML = '<strong>Stack deploy needed</strong> — the CloudFormation template on main differs from the live stack'
+    + (s.stack_checked_sha ? ' (commit ' + escapeHtml(s.stack_checked_sha.slice(0, 7)) + ')' : '') + ':'
+    + '<ul style="margin:8px 0">' + changes.map(c => '<li>' + escapeHtml(c) + '</li>').join('') + '</ul>'
+    + 'Run <code>./scripts/deploy-cf-template.sh {HOME_REGION}</code> from a machine with admin AWS access.';
+  el.style.display = 'block';
 }}
 
 boot();
