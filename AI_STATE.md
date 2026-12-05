@@ -46,7 +46,6 @@ Shared context for AI tools working on this repo. Keep it current.
 ## Known issues
 
 - Deploy gap: CI (`.github/workflows/publish.yml`) only tests and publishes artifacts/templates; the live stack is updated only when someone runs `scripts/deploy-new-version.sh` (code) or `scripts/deploy-cf-template.sh` (template) manually.
-- Cognito is half-built: CFN can provision the pool/client/domain and `/admin` has direct username/password + MFA challenge login, but there is no managed-login redirect flow or token refresh, and CFN parameter descriptions still call it a "later integration".
 - Existing `uptime-monitor` roles keep the old broader policy; `regions.py` only writes the policy when it creates the role.
 - Notification settings (quiet hours, reminders, sleep, TTL) are stored but mostly not enforced; alerts are transition-only to the per-host SNS topic.
 - Metrics roadmap (runtime/RAM/execution per region) is not implemented beyond check history and latency.
@@ -78,4 +77,10 @@ Shared context for AI tools working on this repo. Keep it current.
 - Added `CloudflareOriginSecret` parameter and the Cloudflare origin gate (IP range + secret header); admin UI skips the token prompt in this mode.
 - Decisions: Access is the only admin login in this mode; direct Function URL admin is blocked; secret is a NoEcho parameter in a Lambda env var (readable by anyone who can view the function config).
 - Live since 2026-12-04: `uptime.maimons.dev` → Cloudflare (proxied) → Worker `uptime-proxy` → Function URL; Access app on `/admin` and `/api` (team `muddy-violet-0950`); secret set; IP allowlist cleared. The old CloudFront distribution is unused.
-- Follow-up: remove the unused CloudFront distribution (keep the `uptime` DNS record), remove Cognito and the CloudFront/ACM custom-domain code; move scripts to Access service tokens; optionally verify the Access JWT in the Lambda.
+- Follow-up: ~~remove the unused CloudFront distribution~~ (done 2026-12-05), ~~remove Cognito~~ (done 2026-12-05), and the CloudFront/ACM custom-domain code; move scripts to Access service tokens; optionally verify the Access JWT in the Lambda.
+
+### 2026-12-05 — Remove Cognito; clean up unused AWS resources
+- Merged PRs #2 and #4 (#3 closed when its base branch was deleted; #4 replaced it). Live code and template match `main`.
+- Deleted the unused CloudFront distribution and ACM certificate for `uptime.maimons.dev`; reset custom-domain settings. The ACM validation CNAME in Cloudflare DNS must be removed by hand.
+- Removed Cognito end to end: template parameters/resources/IAM/outputs, server auth and `/api/account` + `/api/cognito/*`, the Account tab, login challenge UI, cost-estimator Cognito line, helper scripts. Admin auth is now admin token or Cloudflare Access only.
+- `terraform/` still mentions Cognito; it is unmaintained and was left alone.

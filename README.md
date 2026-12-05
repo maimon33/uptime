@@ -28,7 +28,7 @@ bootstrap path.
 - Public status page
 - Admin UI
 - Password-only admin auth, with optional admin IP allowlisting
-- Optional Cognito admin sign-in with MFA support
+- Optional Cloudflare Access admin login (per-user identity and MFA via your identity provider)
 - Status-page themes, brand name, logo, and title
 - Status-page maintenance notice and public subscribe links
 - Custom-domain deploy/destroy flow from the admin UI using CloudFront + ACM, with manual DNS record instructions
@@ -92,64 +92,18 @@ The stack region becomes the **home region**. That region hosts:
 
 ## Authentication
 
-Two admin-auth tracks are documented now:
+Two admin-auth modes:
 
-- `Password only`
-  This is the active built-in flow today. The admin key lives in Secrets
-  Manager and `/admin` uses it as a bearer token for the API.
-- `Cognito`
-  CloudFormation can now provision a Cognito User Pool, User Pool Client, and
-  optional managed-login domain, and `/admin` can sign in directly with
-  Cognito username/password plus MFA when enabled.
+- `Admin token` (default)
+  The admin key lives in Secrets Manager and `/admin` uses it as a bearer
+  token for the API. Strongly consider setting `AdminAllowedIpCidrs` to limit
+  `/admin` and `/api/*` to trusted networks.
+- `Cloudflare Access`
+  Set `CloudflareOriginSecret` and front the Function URL with the Worker in
+  `cloudflare/worker.js`; admin is then only reachable through Cloudflare and
+  Access is the login.
 
-If you stay on password-only, strongly consider setting `AdminAllowedIpCidrs`
-to limit `/admin` and `/api/*` to trusted networks.
-
-Full guide:
-
-- [Authentication Guide](/Users/assi/Work/repos/maimon33/uptime/docs/authentication.md)
-
-Fastest Cognito setup:
-
-```bash
-./scripts/prepare-cognito-cf.sh eu-central-1 uptime my-uptime-admin maimons.dev
-./scripts/create-cognito-admin-user.sh eu-central-1 uptime you@maimons.dev
-```
-
-The first script prints the CloudFormation deploy command. The second one
-creates the first Cognito user after the stack is up.
-
-### Simple Cognito User Setup
-
-1. Deploy the stack with `AdminAuthMode=cognito`.
-2. Create the first Cognito user:
-
-```bash
-./scripts/create-cognito-admin-user.sh eu-central-1 uptime you@maimons.dev
-```
-
-3. If you want to choose the first temporary password yourself:
-
-```bash
-./scripts/create-cognito-admin-user.sh eu-central-1 uptime you@maimons.dev 'StrongTempPass123!'
-```
-
-4. Open `/admin`.
-5. Sign in with the Cognito email and password.
-6. If Cognito requires it:
-   change the temporary password on first sign-in.
-7. If MFA is enabled:
-   enter the authenticator code when prompted.
-
-What the script does:
-
-- looks up the Cognito User Pool from your stack outputs
-- creates the Cognito user
-- marks the email as verified
-- prints the user pool and client IDs for reference
-
-If you set `CognitoAllowedEmailDomain`, make sure the user email matches that
-domain or admin sign-in will be rejected.
+Full guide: [Authentication Guide](docs/authentication.md)
 
 `AdminApiKey` is optional. If you leave it blank, the stack generates one in
 Secrets Manager:
