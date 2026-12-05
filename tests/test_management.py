@@ -161,13 +161,6 @@ def test_tcp_host_requires_port(mgmt):
     assert response["statusCode"] == 400
 
 
-def test_cognito_cache_evicts_expired_tokens(mgmt):
-    mgmt._cognito_access_token_cache.clear()
-    mgmt._cache_cognito_identity("old", "u", {}, ttl_seconds=-1)
-    mgmt._cache_cognito_identity("new", "u", {})
-    assert set(mgmt._cognito_access_token_cache) == {"new"}
-
-
 CF_IP = "104.16.0.10"
 
 

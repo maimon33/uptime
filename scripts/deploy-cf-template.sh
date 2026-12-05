@@ -32,23 +32,9 @@ Environment overrides:
   CF_ADMIN_API_KEY
     Optional admin password/token override. Usually leave unset on stack updates.
 
-  CF_ADMIN_AUTH_MODE
-    Optional admin auth mode override.
-    Example: password or cognito
-
   CF_ADMIN_ALLOWED_IP_CIDRS
     Optional comma-separated IP allowlist for /admin and /api.
     Set to an empty value (CF_ADMIN_ALLOWED_IP_CIDRS=) to clear it.
-
-  CF_COGNITO_MANAGED_DOMAIN_PREFIX
-    Optional Cognito managed domain prefix override.
-
-  CF_COGNITO_ALLOWED_EMAIL_DOMAIN
-    Optional Cognito allowed email domain hint.
-
-  CF_COGNITO_MFA_MODE
-    Optional Cognito MFA mode override.
-    Allowed values: OFF, OPTIONAL, ON
 
   CF_CLOUDFLARE_ORIGIN_SECRET
     Optional shared secret Cloudflare sends in the X-Origin-Secret header.
@@ -129,11 +115,7 @@ existing_keys = set(sys.argv[3].split())
 
 mapping = [
     ("AdminApiKey", "CF_ADMIN_API_KEY"),
-    ("AdminAuthMode", "CF_ADMIN_AUTH_MODE"),
     ("AdminAllowedIpCidrs", "CF_ADMIN_ALLOWED_IP_CIDRS"),
-    ("CognitoManagedDomainPrefix", "CF_COGNITO_MANAGED_DOMAIN_PREFIX"),
-    ("CognitoAllowedEmailDomain", "CF_COGNITO_ALLOWED_EMAIL_DOMAIN"),
-    ("CognitoMfaMode", "CF_COGNITO_MFA_MODE"),
     ("CloudflareOriginSecret", "CF_CLOUDFLARE_ORIGIN_SECRET"),
 ]
 

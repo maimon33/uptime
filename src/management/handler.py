@@ -12,9 +12,6 @@ Routes (public):
 
 API (admin key required):
   GET              /api/auth
-  GET/POST         /api/account
-  POST             /api/cognito/login
-  POST             /api/cognito/respond
   GET/POST         /api/hosts
   GET/PUT/DELETE   /api/hosts/:id
   GET              /api/hosts/:id/checks
@@ -64,7 +61,6 @@ _route53 = None
 _dynamodb_client = None
 _cloudwatch = {}
 _logs = {}
-_cognito_idp = None
 
 def _db():
     global _dynamodb
@@ -145,12 +141,6 @@ def _logs_client(region_name: str):
     return client
 
 
-def _cognito_idp_client():
-    global _cognito_idp
-    if _cognito_idp is None:
-        _cognito_idp = boto3.client("cognito-idp", region_name=HOME_REGION)
-    return _cognito_idp
-
 # ── Config ────────────────────────────────────────────────────────────────────
 HOSTS_TABLE     = os.environ["HOSTS_TABLE"]
 CHECKS_TABLE    = os.environ["CHECKS_TABLE"]
@@ -160,7 +150,6 @@ HOME_REGION     = os.environ.get("HOME_REGION", os.environ.get("AWS_REGION", "us
 RETENTION_DAYS  = int(os.environ.get("RETENTION_DAYS", "90"))
 READ_ONLY_MODE  = str(os.environ.get("READ_ONLY_MODE", "")).strip().lower() in {"1", "true", "yes", "on"}
 ADMIN_ALLOWED_IP_CIDRS = [cidr.strip() for cidr in os.environ.get("ADMIN_ALLOWED_IP_CIDRS", "").split(",") if cidr.strip()]
-ADMIN_AUTH_MODE = (os.environ.get("ADMIN_AUTH_MODE", "password") or "password").strip().lower()
 CLOUDFLARE_ORIGIN_SECRET = (os.environ.get("CLOUDFLARE_ORIGIN_SECRET", "") or "").strip()
 CLOUDFLARE_ORIGIN_SECRET_HEADER = "x-origin-secret"
 CLOUDFLARE_IPS_URL = "https://api.cloudflare.com/client/v4/ips"
@@ -172,10 +161,6 @@ CLOUDFLARE_FALLBACK_CIDRS = [
     "2a06:98c0::/29", "2c0f:f248::/32",
 ]
 _cloudflare_networks = None
-COGNITO_USER_POOL_ID = (os.environ.get("COGNITO_USER_POOL_ID", "") or "").strip()
-COGNITO_USER_POOL_CLIENT_ID = (os.environ.get("COGNITO_USER_POOL_CLIENT_ID", "") or "").strip()
-COGNITO_USER_POOL_DOMAIN = (os.environ.get("COGNITO_USER_POOL_DOMAIN", "") or "").strip()
-COGNITO_ALLOWED_EMAIL_DOMAIN = (os.environ.get("COGNITO_ALLOWED_EMAIL_DOMAIN", "") or "").strip().lower()
 DEFAULT_MONITOR_TIERS = [60, 300]
 RECOMMENDED_MONITOR_TIERS = [60, 300, 900, 3600]
 
@@ -245,7 +230,6 @@ _PUBLIC_DEMO_SCREENSHOTS = [
 
 _cached_admin_key = None
 _build_info_cache = None
-_cognito_access_token_cache = {}
 _status_page_cache = (0.0, None)
 STATUS_PAGE_CACHE_SECONDS = 30
 AUDIT_RETENTION_DAYS = 30
@@ -299,10 +283,6 @@ def handler(event, context):
             if not _admin_ip_allowed(event):
                 _log("warn", "api_ip_blocked", method=method, path=path, client_ip=_client_ip(event), allowed_cidrs=ADMIN_ALLOWED_IP_CIDRS)
                 return _json(403, {"error": "Admin access from this IP is not allowed."})
-            if _is_public_api_path(method, path):
-                response = _route_api(method, path, event)
-                _log("info", "api_public_request_completed", method=method, path=path, status_code=response.get("statusCode"))
-                return response
             authed = _auth(event)
             if not authed:
                 _log("warn", "api_request_unauthorized", method=method, path=path)
@@ -330,10 +310,6 @@ def _is_read_only() -> bool:
     return READ_ONLY_MODE
 
 
-def _is_cognito_enabled() -> bool:
-    return ADMIN_AUTH_MODE == "cognito" and bool(COGNITO_USER_POOL_ID and COGNITO_USER_POOL_CLIENT_ID)
-
-
 def _build_info() -> dict:
     global _build_info_cache
     if _build_info_cache is None:
@@ -343,12 +319,7 @@ def _build_info() -> dict:
             "region": HOME_REGION,
             "function_name": os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "uptime-management"),
             "read_only_mode": _is_read_only(),
-            "admin_auth_mode": ADMIN_AUTH_MODE,
-            "cognito_enabled": _is_cognito_enabled(),
-            "cognito_user_pool_id": COGNITO_USER_POOL_ID,
-            "cognito_user_pool_client_id": COGNITO_USER_POOL_CLIENT_ID,
-            "cognito_user_pool_domain": COGNITO_USER_POOL_DOMAIN,
-            "cognito_allowed_email_domain": COGNITO_ALLOWED_EMAIL_DOMAIN,
+            "cloudflare_access": _is_cloudflare_mode(),
         }
         try:
             path = Path(__file__).with_name("_build_info.json")
@@ -606,58 +577,6 @@ def _matches_admin_key(token: str) -> bool:
         return False
 
 
-def _cache_cognito_identity(token: str, username: str, attrs: dict, ttl_seconds: int = 240) -> None:
-    if token:
-        now = time.time()
-        for cached_token in [t for t, e in _cognito_access_token_cache.items() if e["expires_at"] <= now]:
-            _cognito_access_token_cache.pop(cached_token, None)
-        _cognito_access_token_cache[token] = {
-            "username": username,
-            "attributes": attrs,
-            "expires_at": time.time() + ttl_seconds,
-        }
-
-
-def _get_cached_cognito_identity(token: str) -> dict | None:
-    entry = _cognito_access_token_cache.get(token)
-    if not entry:
-        return None
-    if entry["expires_at"] <= time.time():
-        _cognito_access_token_cache.pop(token, None)
-        return None
-    return entry
-
-
-def _email_domain_allowed(email: str) -> bool:
-    if not COGNITO_ALLOWED_EMAIL_DOMAIN:
-        return True
-    domain = (email or "").split("@")[-1].strip().lower()
-    return bool(domain) and domain == COGNITO_ALLOWED_EMAIL_DOMAIN
-
-
-def _cognito_identity_from_access_token(token: str, *, use_cache: bool = True) -> tuple[bool, dict]:
-    if not token or not _is_cognito_enabled():
-        return False, {}
-    if use_cache:
-        cached = _get_cached_cognito_identity(token)
-        if cached:
-            return True, cached
-    try:
-        response = _cognito_idp_client().get_user(AccessToken=token)
-    except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code", "ClientError")
-        _log("warn", "cognito_get_user_failed", error_code=code)
-        return False, {}
-    attrs = {item.get("Name"): item.get("Value", "") for item in response.get("UserAttributes", [])}
-    email = attrs.get("email", "")
-    if not _email_domain_allowed(email):
-        _log("warn", "cognito_email_domain_rejected", email=email, allowed_domain=COGNITO_ALLOWED_EMAIL_DOMAIN)
-        return False, {}
-    identity = {"username": response.get("Username", ""), "attributes": attrs}
-    _cache_cognito_identity(token, identity["username"], identity["attributes"])
-    return True, identity
-
-
 def _auth_context(event: dict) -> dict:
     if _is_cloudflare_mode():
         if not _via_cloudflare(event):
@@ -670,10 +589,6 @@ def _auth_context(event: dict) -> dict:
     admin_ok = _matches_admin_key(token)
     if admin_ok:
         return {"ok": True, "mode": "admin_key", "token": token, "identity": {}}
-    if _is_cognito_enabled():
-        cognito_ok, identity = _cognito_identity_from_access_token(token)
-        if cognito_ok:
-            return {"ok": True, "mode": "cognito", "token": token, "identity": identity}
     return {"ok": False, "mode": "unknown", "token": token, "identity": {}}
 
 
@@ -687,310 +602,6 @@ def _auth(event: dict) -> bool:
         return False
     _log("info", "auth_checked", ok=True, mode=ctx["mode"], username=(ctx.get("identity") or {}).get("username"), token_length=len(ctx.get("token", "")))
     return True
-
-
-def _is_public_api_path(method: str, path: str) -> bool:
-    return method == "POST" and path in {"/api/cognito/login", "/api/cognito/respond"}
-
-
-def _cognito_auth_response(payload: dict) -> dict:
-    result = payload.get("AuthenticationResult") or {}
-    if result.get("AccessToken"):
-        token = result["AccessToken"]
-        ok, identity = _cognito_identity_from_access_token(token, use_cache=False)
-        if not ok:
-            return _json(403, {"error": "This Cognito account is not allowed to access the admin UI."})
-        return _json(200, {
-            "ok": True,
-            "mode": "cognito",
-            "access_token": token,
-            "expires_in": result.get("ExpiresIn", 3600),
-            "username": identity.get("username", ""),
-        })
-    challenge_name = payload.get("ChallengeName", "")
-    challenge_parameters = payload.get("ChallengeParameters") or {}
-    challenge_map = {
-        "SOFTWARE_TOKEN_MFA": "SOFTWARE_TOKEN_MFA",
-        "SMS_MFA": "SMS_MFA",
-        "NEW_PASSWORD_REQUIRED": "NEW_PASSWORD_REQUIRED",
-        "MFA_SETUP": "MFA_SETUP",
-    }
-    if challenge_name in challenge_map:
-        return _json(200, {
-            "ok": False,
-            "mode": "cognito",
-            "challenge": challenge_map[challenge_name],
-            "session": payload.get("Session", ""),
-            "challenge_parameters": challenge_parameters,
-        })
-    return _json(400, {"error": f"Unsupported Cognito challenge: {challenge_name or 'unknown'}"})
-
-
-def _cognito_login(body: dict) -> dict:
-    if not _is_cognito_enabled():
-        return _json(400, {"error": "Cognito admin authentication is not enabled for this deployment."})
-    username = (body.get("username") or body.get("email") or "").strip()
-    password = body.get("password") or ""
-    if not username or not password:
-        return _json(400, {"error": "Email/username and password are required."})
-    try:
-        response = _cognito_idp_client().initiate_auth(
-            ClientId=COGNITO_USER_POOL_CLIENT_ID,
-            AuthFlow="USER_PASSWORD_AUTH",
-            AuthParameters={"USERNAME": username, "PASSWORD": password},
-        )
-    except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code", "ClientError")
-        _log("warn", "cognito_login_failed", error_code=code, username=username)
-        if code in {"NotAuthorizedException", "UserNotFoundException"}:
-            return _json(401, {"error": "Invalid Cognito credentials."})
-        if code == "PasswordResetRequiredException":
-            return _json(401, {"error": "Password reset required for this Cognito user."})
-        return _json(400, {"error": f"Cognito login failed: {code}"})
-    _log("info", "cognito_login_started", username=username, challenge=response.get("ChallengeName"))
-    return _cognito_auth_response(response)
-
-
-def _cognito_respond(body: dict) -> dict:
-    if not _is_cognito_enabled():
-        return _json(400, {"error": "Cognito admin authentication is not enabled for this deployment."})
-    challenge = (body.get("challenge") or "").strip()
-    session = (body.get("session") or "").strip()
-    username = (body.get("username") or body.get("email") or "").strip()
-    if not challenge or not session or not username:
-        return _json(400, {"error": "Challenge, session, and username are required."})
-    challenge_responses = {"USERNAME": username}
-    if challenge == "SOFTWARE_TOKEN_MFA":
-        code = (body.get("code") or body.get("mfa_code") or "").strip()
-        if not code:
-            return _json(400, {"error": "Enter the authenticator code."})
-        challenge_responses["SOFTWARE_TOKEN_MFA_CODE"] = code
-    elif challenge == "SMS_MFA":
-        code = (body.get("code") or "").strip()
-        if not code:
-            return _json(400, {"error": "Enter the MFA code."})
-        challenge_responses["SMS_MFA_CODE"] = code
-    elif challenge == "NEW_PASSWORD_REQUIRED":
-        new_password = body.get("new_password") or ""
-        if not new_password:
-            return _json(400, {"error": "Enter a new password to complete sign-in."})
-        challenge_responses["NEW_PASSWORD"] = new_password
-    else:
-        return _json(400, {"error": f"Unsupported Cognito challenge: {challenge}"})
-    try:
-        response = _cognito_idp_client().respond_to_auth_challenge(
-            ClientId=COGNITO_USER_POOL_CLIENT_ID,
-            ChallengeName=challenge,
-            Session=session,
-            ChallengeResponses=challenge_responses,
-        )
-    except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code", "ClientError")
-        _log("warn", "cognito_challenge_failed", error_code=code, username=username, challenge=challenge)
-        if code == "CodeMismatchException":
-            return _json(401, {"error": "That MFA code was not accepted."})
-        if code == "ExpiredCodeException":
-            return _json(401, {"error": "That MFA code expired. Start sign-in again."})
-        if code == "InvalidPasswordException":
-            return _json(400, {"error": "The new password does not meet the pool policy."})
-        return _json(400, {"error": f"Cognito challenge failed: {code}"})
-    _log("info", "cognito_challenge_completed", username=username, challenge=challenge, next_challenge=response.get("ChallengeName"))
-    return _cognito_auth_response(response)
-
-
-def _require_cognito_account_context(event: dict) -> tuple[dict | None, dict | None]:
-    if not _is_cognito_enabled():
-        return None, _json(400, {"error": "Cognito admin authentication is not enabled for this deployment."})
-    ctx = _auth_context(event)
-    if not ctx.get("ok"):
-        return None, _json(401, {"error": "Sign in to continue."})
-    if ctx.get("mode") != "cognito":
-        return None, _json(400, {"error": "Account details are available only when you are signed in with Cognito. Sign out and use Cognito instead of the emergency admin token."})
-    return ctx, None
-
-
-def _cognito_user_payload(identity: dict) -> dict:
-    attrs = identity.get("attributes") or {}
-    return {
-        "mode": "cognito",
-        "username": identity.get("username", ""),
-        "email": attrs.get("email", ""),
-        "email_verified": attrs.get("email_verified", "").lower() == "true",
-        "phone_number": attrs.get("phone_number", ""),
-        "phone_verified": attrs.get("phone_number_verified", "").lower() == "true",
-        "preferred_mfa": identity.get("preferred_mfa_setting") or "",
-        "mfa_methods": identity.get("user_mfa_settings") or [],
-        "allowed_email_domain": COGNITO_ALLOWED_EMAIL_DOMAIN,
-    }
-
-
-def _get_account(event: dict) -> dict:
-    if not _is_cognito_enabled():
-        return _json(200, {
-            "mode": "password",
-            "note": "This deployment is using the shared admin token flow, so there is no per-user Cognito account profile to manage here.",
-        })
-    ctx = _auth_context(event)
-    if not ctx.get("ok"):
-        return _json(401, {"error": "Sign in to continue."})
-    if ctx.get("mode") != "cognito":
-        return _json(200, {
-            "mode": "admin_key",
-            "note": "You are using the emergency admin token. Sign out and sign back in with Cognito to manage your own account profile, password, and MFA.",
-        })
-    ok, identity = _cognito_identity_from_access_token(ctx["token"], use_cache=False)
-    if not ok:
-        return _json(401, {"error": "Your Cognito session expired. Sign in again."})
-    identity["preferred_mfa_setting"] = identity["attributes"].get("preferredMfaSetting", identity.get("preferred_mfa_setting", ""))
-    try:
-        user_response = _cognito_idp_client().get_user(AccessToken=ctx["token"])
-        identity["preferred_mfa_setting"] = user_response.get("PreferredMfaSetting", "")
-        identity["user_mfa_settings"] = user_response.get("UserMFASettingList", [])
-    except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code", "ClientError")
-        _log("warn", "cognito_account_get_user_failed", error_code=code)
-        identity["preferred_mfa_setting"] = ""
-        identity["user_mfa_settings"] = []
-    return _json(200, _cognito_user_payload(identity))
-
-
-def _run_account_action(body: dict, event: dict) -> dict:
-    action = (body.get("action") or "").strip()
-    if action == "update_profile":
-        return _account_update_profile(body, event)
-    if action == "change_password":
-        return _account_change_password(body, event)
-    if action == "begin_totp":
-        return _account_begin_totp(event)
-    if action == "verify_totp":
-        return _account_verify_totp(body, event)
-    if action == "disable_totp":
-        return _account_disable_totp(event)
-    return _json(400, {"error": "Unknown account action."})
-
-
-def _account_update_profile(body: dict, event: dict) -> dict:
-    ctx, error = _require_cognito_account_context(event)
-    if error:
-        return error
-    email = (body.get("email") or "").strip()
-    phone = (body.get("phone_number") or "").strip()
-    attrs = []
-    if email:
-        if not _email_domain_allowed(email):
-            return _json(400, {"error": f"Email must match @{COGNITO_ALLOWED_EMAIL_DOMAIN}."})
-        attrs.append({"Name": "email", "Value": email})
-    if phone:
-        attrs.append({"Name": "phone_number", "Value": phone})
-    try:
-        if attrs:
-            _cognito_idp_client().update_user_attributes(AccessToken=ctx["token"], UserAttributes=attrs)
-        delete_attrs = []
-        if phone == "":
-            delete_attrs.append("phone_number")
-            delete_attrs.append("phone_number_verified")
-        if delete_attrs:
-            _cognito_idp_client().delete_user_attributes(AccessToken=ctx["token"], UserAttributeNames=delete_attrs)
-    except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code", "ClientError")
-        _log("warn", "cognito_account_update_profile_failed", error_code=code)
-        return _json(400, {"error": f"Profile update failed: {code}"})
-    _cognito_access_token_cache.pop(ctx["token"], None)
-    return _get_account(event)
-
-
-def _account_change_password(body: dict, event: dict) -> dict:
-    ctx, error = _require_cognito_account_context(event)
-    if error:
-        return error
-    current_password = body.get("current_password") or ""
-    new_password = body.get("new_password") or ""
-    if not current_password or not new_password:
-        return _json(400, {"error": "Current password and new password are required."})
-    try:
-        _cognito_idp_client().change_password(
-            AccessToken=ctx["token"],
-            PreviousPassword=current_password,
-            ProposedPassword=new_password,
-        )
-    except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code", "ClientError")
-        _log("warn", "cognito_account_change_password_failed", error_code=code)
-        if code == "NotAuthorizedException":
-            return _json(401, {"error": "Current password was not accepted."})
-        if code == "InvalidPasswordException":
-            return _json(400, {"error": "The new password does not meet the Cognito password policy."})
-        return _json(400, {"error": f"Password change failed: {code}"})
-    return _json(200, {"ok": True, "message": "Password updated."})
-
-
-def _account_begin_totp(event: dict) -> dict:
-    ctx, error = _require_cognito_account_context(event)
-    if error:
-        return error
-    identity = ctx.get("identity") or {}
-    issuer = (_SETTINGS_DEFAULTS.get("status_page_brand_name") or "Uptime").strip() or "Uptime"
-    label = identity.get("attributes", {}).get("email") or identity.get("username", "admin")
-    try:
-        response = _cognito_idp_client().associate_software_token(AccessToken=ctx["token"])
-    except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code", "ClientError")
-        _log("warn", "cognito_account_begin_totp_failed", error_code=code)
-        return _json(400, {"error": f"Unable to start authenticator setup: {code}"})
-    secret_code = response.get("SecretCode", "")
-    otpauth_uri = f"otpauth://totp/{quote(issuer)}:{quote(label)}?secret={secret_code}&issuer={quote(issuer)}"
-    return _json(200, {
-        "ok": True,
-        "secret_code": secret_code,
-        "otpauth_uri": otpauth_uri,
-        "label": label,
-        "issuer": issuer,
-    })
-
-
-def _account_verify_totp(body: dict, event: dict) -> dict:
-    ctx, error = _require_cognito_account_context(event)
-    if error:
-        return error
-    code = (body.get("code") or "").strip()
-    preferred = bool(body.get("preferred", True))
-    if not code:
-        return _json(400, {"error": "Enter the 6-digit authenticator code."})
-    try:
-        verify = _cognito_idp_client().verify_software_token(
-            AccessToken=ctx["token"],
-            UserCode=code,
-            FriendlyDeviceName=(body.get("device_name") or "Authenticator").strip() or "Authenticator",
-        )
-        if verify.get("Status") != "SUCCESS":
-            return _json(400, {"error": "Authenticator verification was not accepted."})
-        _cognito_idp_client().set_user_mfa_preference(
-            AccessToken=ctx["token"],
-            SoftwareTokenMfaSettings={"Enabled": True, "PreferredMfa": preferred},
-        )
-    except ClientError as exc:
-        code_name = exc.response.get("Error", {}).get("Code", "ClientError")
-        _log("warn", "cognito_account_verify_totp_failed", error_code=code_name)
-        if code_name in {"CodeMismatchException", "EnableSoftwareTokenMFAException"}:
-            return _json(400, {"error": "That authenticator code was not accepted. Double-check the secret and current 6-digit code."})
-        return _json(400, {"error": f"Authenticator setup failed: {code_name}"})
-    return _get_account(event)
-
-
-def _account_disable_totp(event: dict) -> dict:
-    ctx, error = _require_cognito_account_context(event)
-    if error:
-        return error
-    try:
-        _cognito_idp_client().set_user_mfa_preference(
-            AccessToken=ctx["token"],
-            SoftwareTokenMfaSettings={"Enabled": False, "PreferredMfa": False},
-        )
-    except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code", "ClientError")
-        _log("warn", "cognito_account_disable_totp_failed", error_code=code)
-        return _json(400, {"error": f"Unable to disable authenticator MFA: {code}"})
-    return _get_account(event)
 
 
 # ── API router ────────────────────────────────────────────────────────────────
@@ -1026,20 +637,8 @@ def _route_api(method: str, path: str, event: dict) -> dict:
     # ── /api/settings ─────────────────────────────────────────────────────────
     if resource == "auth":
         if method == "GET":
-            mode = "cloudflare_access" if _is_cloudflare_mode() else ("cognito" if _is_cognito_enabled() else "password")
+            mode = "cloudflare_access" if _is_cloudflare_mode() else "password"
             return _json(200, {"ok": True, "mode": mode})
-
-    if resource == "account":
-        if method == "GET":
-            return _get_account(event)
-        if method == "POST":
-            return _run_account_action(body, event)
-
-    if resource == "cognito":
-        if method == "POST" and rid == "login":
-            return _cognito_login(body)
-        if method == "POST" and rid == "respond":
-            return _cognito_respond(body)
 
     if resource == "debug" and rid == "version":
         if method == "GET":
@@ -2903,8 +2502,6 @@ _CLOUDFRONT_PLAN_COSTS = {
     "business": 200.0,
     "premium": 1000.0,
 }
-_COGNITO_ESSENTIALS_DIRECT_MAU_FREE_TIER = 10_000
-_COGNITO_ESSENTIALS_DIRECT_MAU_PRICE = 0.015
 _LAMBDA_REQUEST_PRICE_PER_MILLION = 0.20
 _LAMBDA_GB_SECOND_PRICE = 0.00001667
 _DDB_WRITE_PRICE_PER_MILLION = 1.25
@@ -3049,7 +2646,6 @@ def _cost_usage_snapshot(defaults: dict) -> dict:
             "probe_regions": len(regions),
             "lambda_functions": 1 + len(regions),
             "custom_domain_configured": bool(custom_domain.get("configured")),
-            "cognito_enabled": bool(defaults.get("cognito_enabled")),
         },
         "tables": tables,
         "lambda": {
@@ -3107,8 +2703,6 @@ def _cost_estimate(qs: dict) -> dict:
     days     = int(qs.get("days",     [str(defaults["retention_days"])])[0])
     custom_domain_enabled = str(qs.get("custom_domain", [str(int(defaults.get("custom_domain_enabled", 0)))])[0]).strip().lower() in {"1", "true", "yes", "on"}
     cloudfront_plan = str(qs.get("cloudfront_plan", [defaults.get("cloudfront_plan", "payg")])[0] or "payg").strip().lower()
-    cognito_enabled = str(qs.get("cognito_enabled", [str(int(defaults.get("cognito_enabled", 0)))])[0]).strip().lower() in {"1", "true", "yes", "on"}
-    cognito_admin_mau = max(0, int(qs.get("cognito_admin_mau", [str(defaults.get("cognito_admin_mau", 0))])[0]))
     if cloudfront_plan not in _CLOUDFRONT_PLAN_COSTS:
         cloudfront_plan = "payg"
 
@@ -3132,11 +2726,7 @@ def _cost_estimate(qs: dict) -> dict:
     log_gb       = (checks_mo * 100) / (1024 ** 3)
     log_cost     = max(0, (log_gb - 5) * 0.50)
     cloudfront_custom_domain_cost = _CLOUDFRONT_PLAN_COSTS[cloudfront_plan] if custom_domain_enabled else 0.0
-    cognito_auth_cost = 0.0
-    if cognito_enabled:
-        cognito_billable_mau = max(0, cognito_admin_mau - _COGNITO_ESSENTIALS_DIRECT_MAU_FREE_TIER)
-        cognito_auth_cost = cognito_billable_mau * _COGNITO_ESSENTIALS_DIRECT_MAU_PRICE
-    total        = lambda_cost + ddb_w_cost + ddb_r_cost + storage_cost + log_cost + cloudfront_custom_domain_cost + cognito_auth_cost
+    total        = lambda_cost + ddb_w_cost + ddb_r_cost + storage_cost + log_cost + cloudfront_custom_domain_cost
     usage_gross_total = usage.get("gross_total_usd_per_month", 0.0)
     near_zero = usage_gross_total < 0.01
 
@@ -3148,8 +2738,6 @@ def _cost_estimate(qs: dict) -> dict:
             "retention_days": days,
             "custom_domain": custom_domain_enabled,
             "cloudfront_plan": cloudfront_plan,
-            "cognito_enabled": cognito_enabled,
-            "cognito_admin_mau": cognito_admin_mau,
         },
         "defaults": defaults,
         "monthly_checks": checks_mo,
@@ -3170,14 +2758,13 @@ def _cost_estimate(qs: dict) -> dict:
             "dynamodb_reads_usd":   round(ddb_r_cost,   4),
             "dynamodb_storage_usd": round(storage_cost, 4),
             "cloudfront_custom_domain_usd": round(cloudfront_custom_domain_cost, 4),
-            "cognito_auth_usd":     round(cognito_auth_cost, 4),
             "cloudwatch_logs_usd":  round(log_cost,     4),
         },
         "total_usd_per_month": round(total, 4),
         "usage": usage,
         "usage_total_usd_per_month": round(usage_gross_total, 6),
         "usage_near_zero": near_zero,
-        "note": "AWS Free Tier applied (1M Lambda req/mo, 25GB DynamoDB, 5GB logs). The current scheduler runs once per minute, so Lambda invocations are driven by worker-region count, not by each host's requested interval. CloudFront uses the selected plan cost; pay-as-you-go request and bandwidth overages are not estimated here. Cognito is estimated as direct sign-in MAUs on the Essentials pricing path and excludes SMS, SES email, and advanced add-ons.",
+        "note": "AWS Free Tier applied (1M Lambda req/mo, 25GB DynamoDB, 5GB logs). The current scheduler runs once per minute, so Lambda invocations are driven by worker-region count, not by each host's requested interval. CloudFront uses the selected plan cost; pay-as-you-go request and bandwidth overages are not estimated here.",
     })
 
 
@@ -3191,8 +2778,6 @@ def _default_cost_inputs() -> dict:
         "retention_days": int(settings.get("retention_days", _SETTINGS_DEFAULTS["retention_days"])),
         "custom_domain_enabled": 1 if settings.get("custom_domain_name") else 0,
         "cloudfront_plan": "free" if settings.get("custom_domain_name") else "payg",
-        "cognito_enabled": 1 if (os.environ.get("ADMIN_AUTH_MODE") == "cognito" or os.environ.get("COGNITO_USER_POOL_ID")) else 0,
-        "cognito_admin_mau": 5 if (os.environ.get("ADMIN_AUTH_MODE") == "cognito" or os.environ.get("COGNITO_USER_POOL_ID")) else 0,
         "monitor_tiers": RECOMMENDED_MONITOR_TIERS,
     }
 
@@ -4502,13 +4087,9 @@ select{{width:100%;background:var(--card);border:1px solid var(--border);border-
 def _admin_page() -> str:
     # All AWS regions available for monitor deployment
     build = _build_info()
-    cognito_enabled = _is_cognito_enabled()
     auth_config = {
-        "mode": "cognito" if cognito_enabled else "password",
-        "cognito_enabled": cognito_enabled,
+        "mode": "password",
         "cloudflare_access": _is_cloudflare_mode(),
-        "cognito_domain": COGNITO_USER_POOL_DOMAIN,
-        "allowed_email_domain": COGNITO_ALLOWED_EMAIL_DOMAIN,
     }
     read_only_banner = ""
     if _is_read_only():
@@ -4526,45 +4107,8 @@ Read-only mode is enabled. Browsing still works, but all mutating admin actions 
         "sa-east-1","af-south-1","me-south-1","me-central-1","il-central-1","mx-central-1",
     ]
     region_options = "\n".join(f'<option value="{r}">{r}</option>' for r in all_regions)
-    if cognito_enabled:
-        auth_intro = "Sign in with your Cognito operator account. The access token stays only in this browser session."
-        auth_fields = f"""
-    <div class="form-group" style="margin-bottom:10px">
-      <label>Email / Username</label>
-      <input id="auth-username" type="text" autocomplete="username" placeholder="you@{COGNITO_ALLOWED_EMAIL_DOMAIN or 'company.com'}">
-    </div>
-    <div class="form-group" style="margin-bottom:10px">
-      <label>Password</label>
-      <input id="auth-password" type="password" autocomplete="current-password" placeholder="Enter your Cognito password">
-    </div>
-    <div class="form-group" id="auth-new-password-wrap" style="margin-bottom:10px;display:none">
-      <label>New Password</label>
-      <input id="auth-new-password" type="password" autocomplete="new-password" placeholder="Set a new password">
-      <div class="hint">Shown when Cognito requires a first-time password change.</div>
-    </div>
-    <div class="form-group" id="auth-mfa-wrap" style="margin-bottom:10px;display:none">
-      <label>Authenticator Code</label>
-      <input id="auth-mfa" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
-      <div class="hint" id="auth-mfa-hint">Shown when Cognito requests MFA.</div>
-    </div>
-    <div style="display:flex;gap:10px;flex-wrap:wrap">
-      <button class="btn btn-primary" onclick="loginAdmin()">Sign in with Cognito</button>
-      <button class="btn btn-ghost" type="button" onclick="toggleTokenLogin()">Use emergency admin token</button>
-    </div>
-    <div id="auth-token-wrap" style="display:none;margin-top:14px">
-      <div class="form-group" style="margin-bottom:10px">
-        <label>Emergency Admin Token</label>
-        <input id="auth-key" type="password" placeholder="Paste the break-glass admin token">
-        <div class="hint">This keeps the legacy admin-key path available while Cognito is being rolled out.</div>
-      </div>
-      <button class="btn btn-ghost" onclick="loginWithAdminKey()">Unlock with token</button>
-    </div>"""
-        auth_footer = ""
-        if COGNITO_ALLOWED_EMAIL_DOMAIN:
-            auth_footer = f'<p style="margin-top:18px">Only <strong>@{COGNITO_ALLOWED_EMAIL_DOMAIN}</strong> accounts are accepted for admin access.</p>'
-    else:
-        auth_intro = "Enter the admin password/token for this deployment. It stays in this browser session and is sent as a bearer token to the admin API."
-        auth_fields = """
+    auth_intro = "Enter the admin password/token for this deployment. It stays in this browser session and is sent as a bearer token to the admin API."
+    auth_fields = """
     <div class="form-group" style="margin-bottom:10px">
       <label>Admin Password / Token</label>
       <input id="auth-key" type="password" placeholder="Paste the admin key">
@@ -4572,7 +4116,7 @@ Read-only mode is enabled. Browsing still works, but all mutating admin actions 
     <div style="display:flex;gap:10px">
       <button class="btn btn-primary" onclick="loginAdmin()">Unlock Admin</button>
     </div>"""
-        auth_footer = f"""<p style="margin-top:18px">If the stack generated the token for you, retrieve it with:</p>
+    auth_footer = f"""<p style="margin-top:18px">If the stack generated the token for you, retrieve it with:</p>
     <pre>aws secretsmanager get-secret-value \\
   --secret-id uptime/admin-key \\
   --query SecretString \\
@@ -4852,7 +4396,6 @@ strong{{color:#f8fafc}}
   <div class="menu-wrap">
     <button class="menu-btn" id="more-menu-btn" type="button" onclick="toggleMoreMenu()">General ▾</button>
     <div class="menu-panel" id="more-menu">
-      <button class="menu-item" type="button" onclick="openMenuTab('account')">Account</button>
       <button class="menu-item" type="button" onclick="openMenuTab('settings')">Settings</button>
       <button class="menu-item" type="button" onclick="openMenuTab('guides')">Docs</button>
       <div class="menu-sep"></div>
@@ -5142,80 +4685,6 @@ strong{{color:#f8fafc}}
   </div>
 </div>
 
-<div id="pane-account" style="display:none">
-  <h2>Account</h2>
-  <p class="desc">
-    Review the current signed-in operator, update contact details, change your password, and manage authenticator MFA.
-  </p>
-  <div class="panel">
-    <div id="account-summary" style="color:#94a3b8">Loading…</div>
-  </div>
-  <div class="panel">
-    <h3 style="margin-top:0">Profile</h3>
-    <div class="grid2">
-      <div class="form-group">
-        <label>Email</label>
-        <input id="acct-email" type="email" placeholder="you@example.com">
-        <div class="hint">If an allowed email domain is configured, the updated email must still match it.</div>
-      </div>
-      <div class="form-group">
-        <label>Phone Number</label>
-        <input id="acct-phone" placeholder="+15551234567">
-        <div class="hint">Use E.164 format for the best Cognito compatibility. Leave blank to remove the phone number.</div>
-      </div>
-    </div>
-    <button class="btn btn-primary" onclick="saveAccountProfile()">Save Profile</button>
-  </div>
-  <div class="panel">
-    <h3 style="margin-top:0">Password</h3>
-    <div class="grid2">
-      <div class="form-group">
-        <label>Current Password</label>
-        <input id="acct-current-password" type="password" autocomplete="current-password">
-      </div>
-      <div class="form-group">
-        <label>New Password</label>
-        <input id="acct-new-password" type="password" autocomplete="new-password">
-        <div class="hint">Cognito currently requires at least 14 characters, plus uppercase, lowercase, number, and symbol.</div>
-      </div>
-    </div>
-    <button class="btn btn-primary" onclick="changeAccountPassword()">Change Password</button>
-  </div>
-  <div class="panel">
-    <h3 style="margin-top:0">Authenticator MFA</h3>
-    <div id="acct-mfa-summary" class="hint" style="margin-bottom:12px">Loading MFA status…</div>
-    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">
-      <button class="btn btn-primary" onclick="beginTotpSetup()">Set Up Authenticator</button>
-      <button class="btn btn-ghost" onclick="disableTotp()">Disable Authenticator</button>
-    </div>
-    <div id="acct-totp-setup" style="display:none">
-      <div class="form-group">
-        <label>Authenticator Secret</label>
-        <input id="acct-totp-secret" readonly>
-      </div>
-      <div class="form-group">
-        <label>OTPAuth URI</label>
-        <textarea id="acct-totp-uri" rows="3" readonly></textarea>
-        <div class="hint">Paste the secret into your authenticator app manually, or use the full URI in a QR-code tool if you prefer.</div>
-      </div>
-      <div class="grid2">
-        <div class="form-group">
-          <label>Authenticator Code</label>
-          <input id="acct-totp-code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
-        </div>
-        <div class="form-group">
-          <label>Preferred MFA</label>
-          <select id="acct-totp-preferred">
-            <option value="true" selected>Yes</option>
-            <option value="false">No</option>
-          </select>
-        </div>
-      </div>
-      <button class="btn btn-primary" onclick="verifyTotp()">Verify Authenticator</button>
-    </div>
-  </div>
-</div>
-
 <div id="pane-management" style="display:none">
   <h2>Management</h2>
   <p class="desc">
@@ -5463,11 +4932,6 @@ strong{{color:#f8fafc}}
           <option value="premium">Premium plan ($1000/mo)</option>
         </select>
       </div>
-      <div class="form-group">
-        <label>Cognito Admin MAUs / Month</label>
-        <input id="c-cognito-mau" type="number" value="0" min="0">
-        <div class="hint">Only used when Cognito is deployed. This estimates monthly active admin users, not total user accounts.</div>
-      </div>
     </div>
     <button class="btn btn-primary" onclick="calcCost()">Recalculate Usage Estimate</button>
   </details>
@@ -5486,7 +4950,7 @@ strong{{color:#f8fafc}}
       <ul class="doc-list">
         <li>Keep one home region for the management Lambda and add at least two probe regions for coverage.</li>
         <li>Use a custom domain through CloudFront instead of sending operators to the raw Lambda Function URL.</li>
-        <li>Turn on Cognito if you want named users and MFA; keep the emergency admin token only as a break-glass path.</li>
+        <li>For named users and MFA, put admin behind Cloudflare Access (`CloudflareOriginSecret`, see docs/authentication.md); the admin token stays as the fallback when that mode is off.</li>
         <li>If you stay on password-only admin without CloudFront, restrict `/admin` and `/api/*` with `AdminAllowedIpCidrs`.</li>
       </ul>
       <div class="doc-badges">
@@ -5498,41 +4962,40 @@ strong{{color:#f8fafc}}
     <div class="doc-card">
       <div class="doc-kicker">Useful Endpoints</div>
       <div class="doc-subtitle">Admin</div>
-      <p class="doc-mini">`/admin` is the private control plane. In Cognito mode, operators should sign in with Cognito and use the Account page for password and MFA work.</p>
+      <p class="doc-mini">`/admin` is the private control plane. In Cloudflare mode, operators sign in through Cloudflare Access and no token is needed.</p>
       <div class="doc-subtitle" style="margin-top:12px">Public status</div>
       <p class="doc-mini">`/` or `/status` is the public landing page. `/history` is the detailed timeline and should be the main path for past incidents.</p>
       <div class="doc-subtitle" style="margin-top:12px">Version check</div>
       <pre>GET /api/debug/version
-Authorization: Bearer &lt;admin-token-or-cognito-access-token&gt;</pre>
+Authorization: Bearer &lt;admin-token&gt;</pre>
     </div>
   </div>
 
   <div class="doc-grid">
     <div class="doc-card">
       <div class="doc-kicker">Authentication</div>
-      <h3 style="margin-top:0">Password-only vs Cognito</h3>
+      <h3 style="margin-top:0">Admin token vs Cloudflare Access</h3>
       <div class="doc-columns">
         <div>
-          <div class="doc-subtitle">Password-only</div>
+          <div class="doc-subtitle">Admin token</div>
           <ul class="doc-list">
             <li>Fastest setup and easiest to bootstrap.</li>
             <li>Good for a very small trusted team.</li>
             <li>Shared secret means weaker accountability.</li>
-            <li>Behind CloudFront, prefer WAF or CloudFront rules for viewer IP allowlisting.</li>
+            <li>Pair it with `AdminAllowedIpCidrs` on the raw Function URL.</li>
           </ul>
         </div>
         <div>
-          <div class="doc-subtitle">Cognito</div>
+          <div class="doc-subtitle">Cloudflare Access</div>
           <ul class="doc-list">
-            <li>Per-user identities, password policy, and MFA support.</li>
-            <li>Better for auditability and operator separation.</li>
-            <li>More moving parts: user setup, MFA enrollment, and IAM calls from the management Lambda.</li>
-            <li>For this project, Cognito is the better long-term admin story.</li>
+            <li>Per-user identities and MFA from your identity provider.</li>
+            <li>Admin is reachable only through your Cloudflare zone; direct Function URL admin is blocked.</li>
+            <li>Needs a Cloudflare Worker in front of the Function URL and a shared origin secret.</li>
           </ul>
         </div>
       </div>
       <div class="doc-note">
-        If you use Cognito, keep the old admin token hidden behind the emergency sign-in path only. It is useful for recovery, but it should not be the default operator path once Cognito is working.
+        If Cloudflare is unavailable, clear `CloudflareOriginSecret` to fall back to the admin token on the Function URL.
       </div>
     </div>
 
@@ -5542,7 +5005,6 @@ Authorization: Bearer &lt;admin-token-or-cognito-access-token&gt;</pre>
       <ul class="doc-list">
         <li>`AdminAllowedIpCidrs` protects the raw Lambda URL admin path without affecting the public status page.</li>
         <li>Use it when the operator IP range is stable, especially if you are still on password-only auth.</li>
-        <li>When using Cognito, IP allowlisting is still a good extra control for office/VPN traffic.</li>
       </ul>
       <pre>AdminAllowedIpCidrs=203.0.113.10/32,198.51.100.0/24</pre>
       <div class="doc-note">
@@ -5566,12 +5028,11 @@ Authorization: Bearer &lt;admin-token-or-cognito-access-token&gt;</pre>
       <h3 style="margin-top:0">Split tunnel and firewall notes</h3>
       <ul class="doc-list">
         <li>If operators use a split-tunnel VPN, make sure the browser can still resolve and reach the admin endpoint they use: custom status/admin domain, CloudFront domain, or raw `*.lambda-url.{HOME_REGION}.on.aws` host.</li>
-        <li>If you use Cognito, also allow the Cognito domain and login flows to pass through the user firewall path. That includes the managed domain under `*.auth.{HOME_REGION}.amazoncognito.com` if you enabled it.</li>
+        <li>If you use Cloudflare Access, also allow your `*.cloudflareaccess.com` team domain through the user firewall path.</li>
         <li>DNS failures can look like a broken admin app even when Lambda itself is healthy. Check local DNS resolution first before debugging the stack.</li>
       </ul>
       <pre># Useful local checks on the operator machine
 nslookup your-admin-domain.example.com
-nslookup my-uptime-admin.auth.{HOME_REGION}.amazoncognito.com
 curl -I https://your-admin-domain.example.com/admin</pre>
     </div>
   </div>
@@ -5587,10 +5048,6 @@ curl -I https://your-admin-domain.example.com/admin</pre>
       <div class="doc-subtitle" style="margin-top:12px">Enable or disable read-only mode</div>
       <pre>./scripts/set-management-readonly.sh enable {HOME_REGION}
 ./scripts/set-management-readonly.sh disable {HOME_REGION}</pre>
-      <div class="doc-subtitle" style="margin-top:12px">Prepare a Cognito CloudFormation command</div>
-      <pre>./scripts/prepare-cognito-cf.sh {HOME_REGION} uptime my-uptime-admin maimons.dev OPTIONAL 203.0.113.10/32</pre>
-      <div class="doc-subtitle" style="margin-top:12px">Create a Cognito admin user</div>
-      <pre>./scripts/create-cognito-admin-user.sh {HOME_REGION} uptime you@maimons.dev 'StrongTempPass123!'</pre>
     </div>
 
     <div class="doc-card">
@@ -5726,11 +5183,6 @@ aws secretsmanager put-secret-value \\
 <script>
 const AUTH_CONFIG = {json.dumps(auth_config)};
 let KEY = sessionStorage.getItem('uptime_admin_key') || '';
-let COGNITO_TOKEN = sessionStorage.getItem('uptime_admin_cognito_access_token') || '';
-let COGNITO_CHALLENGE = '';
-let COGNITO_SESSION = '';
-let COGNITO_USERNAME = '';
-let ACCOUNT_CACHE = null;
 let REGIONS_CACHE = [];
 let HOSTS_CACHE = [];
 let SELECTED_HOST_ID = '';
@@ -5739,7 +5191,7 @@ let MODAL_REGION_SCOPE = 'all';
 const RECOMMENDED_MONITOR_TIERS = {json.dumps(RECOMMENDED_MONITOR_TIERS)};
 const CLOUDFRONT_PLAN_COSTS = {json.dumps(_CLOUDFRONT_PLAN_COSTS)};
 function api(path, opts={{}}) {{
-  const authToken = COGNITO_TOKEN || KEY;
+  const authToken = KEY;
   return fetch(path, {{
     cache: 'no-store',
     ...opts,
@@ -5803,107 +5255,17 @@ function hideAuthGate() {{
 }}
 
 async function ensureAuthed() {{
-  if (!AUTH_CONFIG.cloudflare_access && !COGNITO_TOKEN && !KEY) {{
-    showAuthGate(AUTH_CONFIG.cognito_enabled ? 'Sign in with Cognito to continue.' : 'Enter the admin token to continue.');
+  if (!AUTH_CONFIG.cloudflare_access && !KEY) {{
+    showAuthGate('Enter the admin token to continue.');
     return false;
   }}
   const probe = await api('/api/auth');
   if (probe.unauthorized || probe.error) {{
-    showAuthGate(AUTH_CONFIG.cognito_enabled ? 'Your sign-in expired or was rejected. Sign in again.' : 'That token was rejected. Check the value and try again.');
+    showAuthGate('That token was rejected. Check the value and try again.');
     return false;
   }}
   hideAuthGate();
   return true;
-}}
-
-function clearCognitoChallenge() {{
-  COGNITO_CHALLENGE = '';
-  COGNITO_SESSION = '';
-  const mfaWrap = document.getElementById('auth-mfa-wrap');
-  const mfaInput = document.getElementById('auth-mfa');
-  const mfaHint = document.getElementById('auth-mfa-hint');
-  const newPasswordWrap = document.getElementById('auth-new-password-wrap');
-  const newPasswordInput = document.getElementById('auth-new-password');
-  if (mfaWrap) mfaWrap.style.display = 'none';
-  if (mfaInput) mfaInput.value = '';
-  if (mfaHint) mfaHint.textContent = 'Shown when Cognito requests MFA.';
-  if (newPasswordWrap) newPasswordWrap.style.display = 'none';
-  if (newPasswordInput) newPasswordInput.value = '';
-}}
-
-function toggleTokenLogin() {{
-  const wrap = document.getElementById('auth-token-wrap');
-  if (!wrap) return;
-  wrap.style.display = wrap.style.display === 'none' ? '' : 'none';
-}}
-
-function rememberCognitoToken(token) {{
-  COGNITO_TOKEN = token || '';
-  if (COGNITO_TOKEN) sessionStorage.setItem('uptime_admin_cognito_access_token', COGNITO_TOKEN);
-  else sessionStorage.removeItem('uptime_admin_cognito_access_token');
-}}
-
-async function finishCognitoAuth(res) {{
-  if (res.ok && res.access_token) {{
-    KEY = '';
-    sessionStorage.removeItem('uptime_admin_key');
-    rememberCognitoToken(res.access_token);
-    clearCognitoChallenge();
-    const password = document.getElementById('auth-password');
-    const username = document.getElementById('auth-username');
-    if (password) password.value = '';
-    if (username) username.value = '';
-    hideAuthGate();
-    boot();
-    return;
-  }}
-  if (!res.challenge) {{
-    showAuthGate(res.error || 'Cognito sign-in failed.');
-    return;
-  }}
-  COGNITO_CHALLENGE = res.challenge;
-  COGNITO_SESSION = res.session || '';
-  const mfaWrap = document.getElementById('auth-mfa-wrap');
-  const mfaHint = document.getElementById('auth-mfa-hint');
-  const newPasswordWrap = document.getElementById('auth-new-password-wrap');
-  if (res.challenge === 'SOFTWARE_TOKEN_MFA' || res.challenge === 'SMS_MFA') {{
-    if (mfaWrap) mfaWrap.style.display = '';
-    if (mfaHint) mfaHint.textContent = res.challenge === 'SOFTWARE_TOKEN_MFA' ? 'Enter the 6-digit code from your authenticator app.' : 'Enter the MFA code sent by Cognito.';
-    showAuthGate('Complete the MFA challenge to finish signing in.');
-    return;
-  }}
-  if (res.challenge === 'NEW_PASSWORD_REQUIRED') {{
-    if (newPasswordWrap) newPasswordWrap.style.display = '';
-    showAuthGate('Set a new password to complete your first Cognito sign-in.');
-    return;
-  }}
-  if (res.challenge === 'MFA_SETUP') {{
-    showAuthGate('This Cognito user still needs MFA setup. Finish initial setup in Cognito before using the admin UI.');
-    return;
-  }}
-  showAuthGate('Cognito requested an unsupported sign-in challenge.');
-}}
-
-async function loginWithCognito() {{
-  const username = document.getElementById('auth-username')?.value.trim() || '';
-  const password = document.getElementById('auth-password')?.value || '';
-  if (!username || !password) {{
-    showAuthGate('Enter your Cognito username/email and password first.');
-    return;
-  }}
-  COGNITO_USERNAME = username;
-  if (COGNITO_CHALLENGE) {{
-    const body = {{ username: COGNITO_USERNAME, challenge: COGNITO_CHALLENGE, session: COGNITO_SESSION }};
-    if (COGNITO_CHALLENGE === 'SOFTWARE_TOKEN_MFA' || COGNITO_CHALLENGE === 'SMS_MFA') {{
-      body.code = document.getElementById('auth-mfa')?.value.trim() || '';
-    }} else if (COGNITO_CHALLENGE === 'NEW_PASSWORD_REQUIRED') {{
-      body.new_password = document.getElementById('auth-new-password')?.value || '';
-    }}
-    const res = await api('/api/cognito/respond', {{ method:'POST', body: JSON.stringify(body), headers: {{}} }});
-    return finishCognitoAuth(res);
-  }}
-  const res = await api('/api/cognito/login', {{ method:'POST', body: JSON.stringify({{ username, password }}), headers: {{}} }});
-  return finishCognitoAuth(res);
 }}
 
 async function loginWithAdminKey() {{
@@ -5913,8 +5275,6 @@ async function loginWithAdminKey() {{
     return;
   }}
   sessionStorage.setItem('uptime_admin_key', KEY);
-  rememberCognitoToken('');
-  clearCognitoChallenge();
   if (await ensureAuthed()) {{
     const keyInput = document.getElementById('auth-key');
     if (keyInput) keyInput.value = '';
@@ -5923,16 +5283,12 @@ async function loginWithAdminKey() {{
 }}
 
 async function loginAdmin() {{
-  if (AUTH_CONFIG.cognito_enabled) return loginWithCognito();
   return loginWithAdminKey();
 }}
 
 function logoutAdmin() {{
   KEY = '';
-  rememberCognitoToken('');
   sessionStorage.removeItem('uptime_admin_key');
-  ACCOUNT_CACHE = null;
-  clearCognitoChallenge();
   closeMoreMenu();
   showAuthGate('Signed out.');
 }}
@@ -5950,150 +5306,6 @@ function openMenuTab(tab) {{
   show(tab);
 }}
 
-function renderAccountModeNote(message, warn=false) {{
-  const summary = document.getElementById('account-summary');
-  const mfa = document.getElementById('acct-mfa-summary');
-  summary.innerHTML = `<div class="tip" style="margin:0;${{warn ? 'background:#3f2a16;border-color:#d97706;color:#fde68a' : ''}}">${{message}}</div>`;
-  mfa.textContent = 'Authenticator MFA controls are unavailable in the current auth mode.';
-  ['acct-email','acct-phone','acct-current-password','acct-new-password','acct-totp-secret','acct-totp-uri','acct-totp-code'].forEach(id => {{
-    const el = document.getElementById(id);
-    if (el) el.value = '';
-  }});
-  document.getElementById('acct-totp-setup').style.display = 'none';
-}}
-
-function renderAccount(data) {{
-  ACCOUNT_CACHE = data || null;
-  if (!AUTH_CONFIG.cognito_enabled) {{
-    renderAccountModeNote('This deployment is using the shared admin token flow, so there is no per-user Cognito account profile to manage here.');
-    return;
-  }}
-  if ((data || {{}}).mode === 'admin_key') {{
-    renderAccountModeNote(data.note || 'Sign out and sign back in with Cognito to manage your own account profile.', true);
-    return;
-  }}
-  if ((data || {{}}).mode !== 'cognito') {{
-    renderAccountModeNote((data || {{}}).note || 'Account details are unavailable right now.', true);
-    return;
-  }}
-  const summary = document.getElementById('account-summary');
-  const methods = (data.mfa_methods || []).length ? data.mfa_methods.join(', ') : 'None configured';
-  summary.innerHTML = `
-    <div class="grid2">
-      <div><strong>Username</strong><div class="hint">${{data.username || '—'}}</div></div>
-      <div><strong>Email</strong><div class="hint">${{data.email || '—'}} ${{data.email_verified ? '· verified' : '· unverified'}}</div></div>
-      <div><strong>Phone</strong><div class="hint">${{data.phone_number || '—'}} ${{data.phone_verified ? '· verified' : data.phone_number ? '· unverified' : ''}}</div></div>
-      <div><strong>Preferred MFA</strong><div class="hint">${{data.preferred_mfa || 'None'}}</div></div>
-    </div>
-  `;
-  document.getElementById('acct-email').value = data.email || '';
-  document.getElementById('acct-phone').value = data.phone_number || '';
-  document.getElementById('acct-mfa-summary').textContent = `Enabled methods: ${{methods}}. Preferred: ${{data.preferred_mfa || 'None'}}.`;
-  document.getElementById('acct-totp-setup').style.display = 'none';
-}}
-
-async function loadAccount() {{
-  if (!AUTH_CONFIG.cognito_enabled) {{
-    renderAccountModeNote('This deployment is using the shared admin token flow, so there is no per-user Cognito account profile to manage here.');
-    return;
-  }}
-  if (!COGNITO_TOKEN) {{
-    renderAccountModeNote('Sign out and sign back in with Cognito to see your account details, change your password, or manage authenticator MFA.', true);
-    return;
-  }}
-  const data = await api('/api/account');
-  if (data.unauthorized) {{
-    showAuthGate('Your Cognito session expired. Sign in again.');
-    return;
-  }}
-  if (data.error) {{
-    renderAccountModeNote(data.error, true);
-    return;
-  }}
-  renderAccount(data);
-}}
-
-async function saveAccountProfile() {{
-  if (!COGNITO_TOKEN) {{
-    toast('Sign in with Cognito to update your profile.', true);
-    return;
-  }}
-  const res = await api('/api/account', {{
-    method:'POST',
-    body: JSON.stringify({{
-      action:'update_profile',
-      email: document.getElementById('acct-email').value.trim(),
-      phone_number: document.getElementById('acct-phone').value.trim()
-    }})
-  }});
-  if (res.error) {{ toast(res.error, true); return; }}
-  renderAccount(res);
-  toast('Account profile updated');
-}}
-
-async function changeAccountPassword() {{
-  if (!COGNITO_TOKEN) {{
-    toast('Sign in with Cognito to change your password.', true);
-    return;
-  }}
-  const res = await api('/api/account', {{
-    method:'POST',
-    body: JSON.stringify({{
-      action:'change_password',
-      current_password: document.getElementById('acct-current-password').value,
-      new_password: document.getElementById('acct-new-password').value
-    }})
-  }});
-  if (res.error) {{ toast(res.error, true); return; }}
-  document.getElementById('acct-current-password').value = '';
-  document.getElementById('acct-new-password').value = '';
-  toast(res.message || 'Password updated');
-}}
-
-async function beginTotpSetup() {{
-  if (!COGNITO_TOKEN) {{
-    toast('Sign in with Cognito to set up authenticator MFA.', true);
-    return;
-  }}
-  const res = await api('/api/account', {{method:'POST', body: JSON.stringify({{action:'begin_totp'}})}});
-  if (res.error) {{ toast(res.error, true); return; }}
-  document.getElementById('acct-totp-secret').value = res.secret_code || '';
-  document.getElementById('acct-totp-uri').value = res.otpauth_uri || '';
-  document.getElementById('acct-totp-code').value = '';
-  document.getElementById('acct-totp-setup').style.display = '';
-  toast('Authenticator secret generated');
-}}
-
-async function verifyTotp() {{
-  if (!COGNITO_TOKEN) {{
-    toast('Sign in with Cognito to verify authenticator MFA.', true);
-    return;
-  }}
-  const res = await api('/api/account', {{
-    method:'POST',
-    body: JSON.stringify({{
-      action:'verify_totp',
-      code: document.getElementById('acct-totp-code').value.trim(),
-      preferred: document.getElementById('acct-totp-preferred').value === 'true'
-    }})
-  }});
-  if (res.error) {{ toast(res.error, true); return; }}
-  renderAccount(res);
-  toast('Authenticator MFA enabled');
-}}
-
-async function disableTotp() {{
-  if (!COGNITO_TOKEN) {{
-    toast('Sign in with Cognito to disable authenticator MFA.', true);
-    return;
-  }}
-  const res = await api('/api/account', {{method:'POST', body: JSON.stringify({{action:'disable_totp'}})}});
-  if (res.error) {{ toast(res.error, true); return; }}
-  renderAccount(res);
-  toast('Authenticator MFA disabled');
-}}
-
-const PANES = ['hosts','regions','status-page','notifications','account','management','diagnostics','settings','cost','guides'];
 function show(tab) {{
   PANES.forEach((t,i) => {{
     document.getElementById('pane-'+t).style.display = t===tab ? '' : 'none';
@@ -6104,7 +5316,6 @@ function show(tab) {{
   if (tab === 'regions') loadRegions();
   if (tab === 'status-page') loadStatusPage();
   if (tab === 'notifications') loadNotificationSettings();
-  if (tab === 'account') loadAccount();
   if (tab === 'management') loadManagement();
   if (tab === 'diagnostics') loadDiagnostics();
   if (tab === 'settings') loadSettings();
@@ -7761,7 +6972,6 @@ async function loadCostDefaults() {{
       interval_sec: 60,
       retention_days: 90,
       cloudfront_plan: 'payg',
-      cognito_admin_mau: 0,
     }};
     fillCostInputs(fallbackDefaults);
     renderCostEstimate(estimateCostLocal(fallbackDefaults), 'Calculated locally because /api/cost failed.');
@@ -7784,13 +6994,11 @@ function fillCostInputs(defaults={{}}) {{
   document.getElementById('c-interval').value = defaults.interval_sec ?? 300;
   document.getElementById('c-days').value = defaults.retention_days ?? 90;
   document.getElementById('c-cloudfront-plan').value = defaults.cloudfront_plan ?? 'payg';
-  document.getElementById('c-cognito-mau').value = defaults.cognito_admin_mau ?? 0;
 }}
 
 function getCostInputs() {{
   const customDomainInput = document.getElementById('cd-domain');
   const customDomainEnabled = !!(customDomainInput && customDomainInput.value);
-  const cognitoMau = costNumber(document.getElementById('c-cognito-mau').value);
   return {{
     hosts: costNumber(document.getElementById('c-hosts').value),
     regions: costNumber(document.getElementById('c-regions').value),
@@ -7798,8 +7006,6 @@ function getCostInputs() {{
     retention_days: Math.max(1, costNumber(document.getElementById('c-days').value) || 90),
     cloudfront_plan: document.getElementById('c-cloudfront-plan').value || 'payg',
     custom_domain: customDomainEnabled,
-    cognito_enabled: cognitoMau > 0,
-    cognito_admin_mau: cognitoMau,
   }};
 }}
 
@@ -7811,8 +7017,6 @@ function estimateCostLocal(inputs) {{
   const days = Math.max(1, costNumber(inputs.retention_days) || 90);
   const customDomainEnabled = !!inputs.custom_domain;
   const cloudfrontPlan = (inputs.cloudfront_plan || 'payg').toLowerCase();
-  const cognitoEnabled = !!inputs.cognito_enabled;
-  const cognitoAdminMau = Math.max(0, costNumber(inputs.cognito_admin_mau));
   const runsPerMonth = Math.round((30 * 24 * 3600) / effectiveInterval);
   const checksPerDayPerRegion = Math.round(86400 / effectiveInterval);
   const requestedChecksPerDayPerRegion = Math.round(86400 / requestedInterval);
@@ -7832,9 +7036,7 @@ function estimateCostLocal(inputs) {{
   const logGb = (checksPerMonth * 100) / (1024 ** 3);
   const logCost = Math.max(0, (logGb - 5) * 0.50);
   const cloudfrontCost = customDomainEnabled ? (CLOUDFRONT_PLAN_COSTS[cloudfrontPlan] ?? 0) : 0;
-  const cognitoBillableMau = Math.max(0, cognitoAdminMau - 10000);
-  const cognitoCost = cognitoEnabled ? cognitoBillableMau * 0.015 : 0;
-  const total = lambdaCost + ddbWritesCost + ddbReadsCost + storageCost + logCost + cloudfrontCost + cognitoCost;
+  const total = lambdaCost + ddbWritesCost + ddbReadsCost + storageCost + logCost + cloudfrontCost;
   return {{
     inputs: {{
       hosts,
@@ -7842,7 +7044,6 @@ function estimateCostLocal(inputs) {{
       interval_sec: requestedInterval,
       retention_days: days,
       cloudfront_plan: cloudfrontPlan,
-      cognito_admin_mau: cognitoAdminMau,
     }},
     scheduler: {{
       requested_interval_sec: requestedInterval,
@@ -7861,7 +7062,6 @@ function estimateCostLocal(inputs) {{
       dynamodb_reads_usd: +ddbReadsCost.toFixed(4),
       dynamodb_storage_usd: +storageCost.toFixed(4),
       cloudfront_custom_domain_usd: +cloudfrontCost.toFixed(4),
-      cognito_auth_usd: +cognitoCost.toFixed(4),
       cloudwatch_logs_usd: +logCost.toFixed(4),
     }},
     total_usd_per_month: +total.toFixed(4),
@@ -7938,7 +7138,7 @@ async function calcCost() {{
     document.getElementById('usage-cost-rows').innerHTML = '';
     document.getElementById('cost-rows').innerHTML = '';
   }}
-  const data = await api('/api/cost?hosts='+inputs.hosts+'&regions='+inputs.regions+'&interval='+inputs.interval_sec+'&days='+inputs.retention_days+'&custom_domain='+(inputs.custom_domain ? '1' : '0')+'&cloudfront_plan='+encodeURIComponent(inputs.cloudfront_plan)+'&cognito_enabled='+(inputs.cognito_enabled ? '1' : '0')+'&cognito_admin_mau='+inputs.cognito_admin_mau);
+  const data = await api('/api/cost?hosts='+inputs.hosts+'&regions='+inputs.regions+'&interval='+inputs.interval_sec+'&days='+inputs.retention_days+'&custom_domain='+(inputs.custom_domain ? '1' : '0')+'&cloudfront_plan='+encodeURIComponent(inputs.cloudfront_plan));
   if (data.unauthorized) {{
     showAuthGate('Enter the admin token to calculate costs.');
     return;
@@ -7952,7 +7152,7 @@ async function calcCost() {{
 }}
 
 async function boot() {{
-  ['c-hosts','c-regions','c-interval','c-days','c-cloudfront-plan','c-cognito-mau'].forEach(id => {{
+  ['c-hosts','c-regions','c-interval','c-days','c-cloudfront-plan'].forEach(id => {{
     const el = document.getElementById(id);
     if (!el || el.dataset.costBound === '1') return;
     el.dataset.costBound = '1';
