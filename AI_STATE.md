@@ -17,7 +17,10 @@ Shared context for AI tools working on this repo. Keep it current.
 - `cloudflare/worker.js` — Cloudflare Worker that proxies the custom domain to the Function URL and adds `X-Origin-Secret` (Host rewrite is Enterprise-only, so a Worker is required). Deployed by hand in the Cloudflare dashboard.
 - `terraform/` — unmaintained, drifted from CFN (SSM admin key vs Secrets Manager). Do not treat as a source of truth.
 - `scripts/deploy-new-version.sh` — publishes artifacts and updates the live management Lambda + all workers.
-- `scripts/deploy-cf-template.sh` — applies template changes to an existing stack.
+- `scripts/deploy-cf-template.sh` — applies template changes to an existing stack; refreshes the stack banner via `stack-diff.sh` at the end.
+- `scripts/stack-diff.sh` — never-executed change set vs the live stack; records the result with the direct-invoke action `record_stack_diff` (settings keys `stack_pending_changes`, `stack_checked_at`, `stack_checked_sha`) for the admin banner.
+- `.github/workflows/deploy.yml` — manual code deploy + stack diff (also on template merges). Shares concurrency group `uptime-artifacts` with `publish.yml`.
+- `cloudformation/github-deploy-role.yaml` — stack `uptime-github-deploy` (eu-central-1), role `uptime-github-deploy`; trust = `repo:maimon33/uptime:environment:production`. No IAM, stack updates explicitly denied. Deployed by hand; ARN is the `production` environment secret `AWS_DEPLOY_ROLE_ARN`.
 - `scripts/render_ui_preview.py` — renders static UI previews into `dist/preview/`.
 - `DESIGN.md` — design system for the inline UI.
 - `tests/` — pytest; loads both `handler.py` modules via importlib with distinct names and mocks boto3.
@@ -46,7 +49,8 @@ Shared context for AI tools working on this repo. Keep it current.
 
 ## Known issues
 
-- Deploy gap: CI (`.github/workflows/publish.yml`) only tests and publishes artifacts/templates; the live stack is updated only when someone runs `scripts/deploy-new-version.sh` (code) or `scripts/deploy-cf-template.sh` (template) manually.
+- Code deploys run from the GitHub Deploy workflow (manual trigger) or `scripts/deploy-new-version.sh`. Stack (template) changes are human-only via `scripts/deploy-cf-template.sh`; GitHub only detects them.
+- `publish.yml` only runs on pushes touching `src/`, `cloudformation/` or build scripts; test-only changes don't trigger CI.
 - Existing `uptime-monitor` roles keep the old broader policy; `regions.py` only writes the policy when it creates the role.
 - Notification settings (quiet hours, reminders, sleep, TTL) are stored but mostly not enforced; alerts are transition-only (DOWN / RECOVERED).
 - Metrics roadmap (runtime/RAM/execution per region) is not implemented beyond check history and latency.
@@ -96,3 +100,9 @@ Shared context for AI tools working on this repo. Keep it current.
 - PR #5's Cognito removal deleted JS functions by cutting from one function to the next, which also removed the top-level `const PANES` between them; every tab switch threw `ReferenceError`.
 - Restored `PANES` (without `account`). Added `tests/test_admin_js.py`, which runs the rendered admin JS in node with a stub DOM and opens every tab, failing on any ReferenceError. `node --check` alone only catches syntax errors.
 - Deploy only after the `main` CI run finishes: `deploy-new-version.sh` and CI publish to the same `staging/<sha>/` path and collide if run together.
+
+### 2026-12-05 — GitHub deploy workflow + stack diff banner
+- Added `deploy.yml` (manual code deploy, main only, `production` environment) and the `uptime-github-deploy` role, defined in the repo and deployed by hand.
+- Decision (user): full stack deploys stay with humans. GitHub creates a change set, never executes it, and reports pending changes in the run summary and an admin banner.
+- Read-only toggling is not in GitHub: it needs `iam:PutRolePolicy` on the management role, which would let the workflow grant itself anything through that role.
+- `publish.yml` and `deploy.yml` share a concurrency group, so deploys no longer race CI on `staging/<sha>/`.

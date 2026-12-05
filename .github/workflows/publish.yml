@@ -15,6 +15,10 @@ permissions:
   id-token: write
   contents: read
 
+concurrency:
+  group: uptime-artifacts
+  cancel-in-progress: false
+
 env:
   ARTIFACT_PREFIX: uptime
   TEMPLATE_BUCKET: www.maimons.dev

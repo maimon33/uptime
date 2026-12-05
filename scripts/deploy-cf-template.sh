@@ -177,6 +177,7 @@ if [[ "$STACK_EXISTS" -eq 1 ]]; then
       echo "✓ CloudFormation template already up to date"
       echo "  Region: ${REGION}"
       echo "  Stack: ${STACK_NAME}"
+      "$(dirname "$0")/stack-diff.sh" "$REGION" "$STACK_NAME" || echo "warning: could not refresh the admin console stack banner"
       exit 0
     fi
     echo "$update_output" >&2
@@ -195,3 +196,5 @@ echo "✓ CloudFormation template applied"
 echo "  Region: ${REGION}"
 echo "  Stack: ${STACK_NAME}"
 echo "  Template source: ${TEMPLATE_SOURCE}"
+
+"$(dirname "$0")/stack-diff.sh" "$REGION" "$STACK_NAME" || echo "warning: could not refresh the admin console stack banner"

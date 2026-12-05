@@ -324,3 +324,18 @@ def test_test_notification_reports_failure(mgmt):
     response, _ = _test_notification(mgmt, {"channel": "slack", "url": "https://hooks.slack.com/x"}, OSError("refused"))
     assert response["statusCode"] == 502
     assert "refused" in json.loads(response["body"])["error"]
+
+
+def test_record_stack_diff_is_direct_invoke_only(mgmt):
+    with mock.patch.object(mgmt, "_load_settings_item", return_value={"host_id": "__settings__", "status_page_title": "x"}), \
+         mock.patch.object(mgmt, "_save_settings_item") as save:
+        result = mgmt.handler({"action": "record_stack_diff", "changes": ["Modify AWS::IAM::Role ManagementRole"], "sha": "abc"}, None)
+    assert result == {"pending": 1}
+    saved = save.call_args[0][0]
+    assert saved["stack_pending_changes"] == ["Modify AWS::IAM::Role ManagementRole"]
+    assert saved["stack_checked_sha"] == "abc"
+    assert saved["status_page_title"] == "x"
+
+    with mock.patch.object(mgmt, "_load_settings_item", return_value={}), mock.patch.object(mgmt, "_save_settings_item") as save:
+        mgmt._update_settings({"stack_pending_changes": []})
+    save.assert_not_called()

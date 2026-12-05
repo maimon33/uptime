@@ -47,6 +47,24 @@ bootstrap path.
   Terraform setup lives in [terraform/README.md](/Users/assi/Work/repos/maimon33/uptime/terraform/README.md)
 - SAR: good future packaging layer on top of the CloudFormation flow
 
+## Deploying from GitHub
+
+The **Deploy** workflow (Actions → Deploy → Run workflow, `main` only) runs the
+tests, deploys the management code and probes (`scripts/deploy-new-version.sh`),
+then compares the live stack with `cloudformation/uptime-bootstrap.yaml`
+(`scripts/stack-diff.sh`). It also runs the comparison on every merge that
+changes the template.
+
+- Only people with write access can start it. Jobs run in the `production`
+  environment, which only allows `main`, and the AWS role
+  (`cloudformation/github-deploy-role.yaml`, deployed once by hand) trusts only
+  that environment.
+- GitHub never applies stack changes. When the stack differs, the run summary
+  and an admin console banner list the pending changes; a human runs
+  `./scripts/deploy-cf-template.sh <region>`, which clears the banner.
+- Read-only mode stays manual (`scripts/set-management-readonly.sh`): it edits
+  the management role's IAM policy, which the GitHub role is not allowed to do.
+
 ## CloudFormation
 
 The official public bootstrap template is hosted in the `www.maimons.dev`

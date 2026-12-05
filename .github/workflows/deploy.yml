@@ -1,0 +1,60 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: Home region of the live uptime-management Lambda
+        type: choice
+        default: eu-central-1
+        options: [eu-central-1, us-east-1, eu-west-1, ap-southeast-1]
+  push:
+    branches: [main]
+    paths:
+      - 'cloudformation/uptime-bootstrap.yaml'
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: uptime-artifacts
+  cancel-in-progress: false
+
+env:
+  HOME_REGION: ${{ inputs.region || 'eu-central-1' }}
+
+jobs:
+  deploy-code:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run tests
+        run: |
+          pip install boto3 pytest
+          python -m pytest -q tests
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.HOME_REGION }}
+      - name: Deploy management code and probes
+        run: ./scripts/deploy-new-version.sh "$HOME_REGION"
+
+  stack-diff:
+    needs: deploy-code
+    if: ${{ !cancelled() && needs.deploy-code.result != 'failure' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.HOME_REGION }}
+      - name: Compare stack with template
+        run: ./scripts/stack-diff.sh "$HOME_REGION"
