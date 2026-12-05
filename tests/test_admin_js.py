@@ -52,6 +52,7 @@ setTimeout(() => {
 @pytest.mark.parametrize("cloudflare_secret", ["", "secret"])
 def test_admin_page_js_has_no_reference_errors(mgmt, tmp_path, monkeypatch, cloudflare_secret):
     monkeypatch.setattr(mgmt, "CLOUDFLARE_ORIGIN_SECRET", cloudflare_secret)
+    monkeypatch.setattr(mgmt, "_embedded_monitor_source_sha", lambda: "")
     page = mgmt._admin_page()
     script = tmp_path / "admin.js"
     script.write_text("\n".join(re.findall(r"<script>(.*?)</script>", page, re.S)))
