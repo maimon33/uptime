@@ -5410,6 +5410,7 @@ function openMenuTab(tab) {{
   show(tab);
 }}
 
+const PANES = ['hosts','regions','status-page','notifications','management','diagnostics','settings','cost','guides'];
 function show(tab) {{
   PANES.forEach((t,i) => {{
     document.getElementById('pane-'+t).style.display = t===tab ? '' : 'none';
