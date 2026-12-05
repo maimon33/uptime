@@ -102,3 +102,67 @@ def test_500_hides_traceback(mgmt, capsys):
     assert "Traceback" not in response["body"]
     assert set(json.loads(response["body"])) == {"error", "request_id"}
     assert "sensitive detail" in capsys.readouterr().out
+
+
+def _conditional_failure(mgmt):
+    return mgmt.ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+
+
+def test_aggregate_skips_deleted_host(mgmt):
+    host = {
+        "host_id": "h1",
+        "current_status": "up",
+        "alert_enabled": True,
+        "alert_sns_arn": "arn:aws:sns:us-east-1:123456789012:t",
+        "alert_after_consecutive_failures": 1,
+    }
+    db = mock.Mock()
+    db.Table.return_value.update_item.side_effect = _conditional_failure(mgmt)
+    with mock.patch.object(mgmt, "_send_alert") as send_alert:
+        mgmt._apply_aggregate_updates(db, [host], _rows("down"), "2026-12-03T00:00:00Z")
+    assert db.Table.return_value.update_item.call_args.kwargs["ConditionExpression"] == "attribute_exists(host_id)"
+    send_alert.assert_not_called()
+
+
+def test_update_deleted_host_returns_404(mgmt):
+    db = mock.Mock()
+    db.Table.return_value.get_item.return_value = {"Item": {"host_id": "h1", "url": "https://a"}}
+    db.Table.return_value.update_item.side_effect = _conditional_failure(mgmt)
+    with mock.patch.object(mgmt, "_db", return_value=db):
+        assert mgmt._update_host("h1", {"name": "renamed"})["statusCode"] == 404
+
+
+def test_delete_host_removes_host_before_checks(mgmt):
+    calls = []
+    hosts, checks = mock.MagicMock(), mock.MagicMock()
+    hosts.get_item.return_value = {"Item": {"host_id": "h1"}}
+    hosts.delete_item.side_effect = lambda **kw: calls.append("host")
+    checks.query.side_effect = lambda **kw: calls.append("checks") or {
+        "Items": [{"host_id": "h1", "checked_at": str(i)} for i in range(3)]
+    }
+    db = mock.Mock()
+    db.Table.side_effect = lambda name: hosts if name == mgmt.HOSTS_TABLE else checks
+    with mock.patch.object(mgmt, "_db", return_value=db), \
+         mock.patch.object(mgmt, "_audit_event"), \
+         mock.patch.object(mgmt, "_log_dynamodb_write") as log_write:
+        assert mgmt._delete_host("h1")["statusCode"] == 204
+    assert calls == ["host", "checks"]
+    assert checks.batch_writer.return_value.__enter__.return_value.delete_item.call_count == 3
+    assert log_write.call_count == 2
+
+
+def test_tcp_host_requires_port(mgmt):
+    assert mgmt._tcp_url_missing_port("tcp", "db.example.com")
+    assert not mgmt._tcp_url_missing_port("tcp", "db.example.com:5432")
+    assert not mgmt._tcp_url_missing_port("tcp", "tcp://db.example.com:5432")
+    assert not mgmt._tcp_url_missing_port("http", "https://example.com")
+    with mock.patch.object(mgmt, "_db"):
+        response = mgmt._create_host({"name": "db", "url": "db.example.com", "check_type": "tcp"})
+    assert response["statusCode"] == 400
+
+
+def test_cognito_cache_evicts_expired_tokens(mgmt):
+    mgmt._cognito_access_token_cache.clear()
+    mgmt._cache_cognito_identity("old", "u", {}, ttl_seconds=-1)
+    mgmt._cache_cognito_identity("new", "u", {})
+    assert set(mgmt._cognito_access_token_cache) == {"new"}

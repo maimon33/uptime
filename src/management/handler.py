@@ -555,6 +555,9 @@ def _matches_admin_key(token: str) -> bool:
 
 def _cache_cognito_identity(token: str, username: str, attrs: dict, ttl_seconds: int = 240) -> None:
     if token:
+        now = time.time()
+        for cached_token in [t for t, e in _cognito_access_token_cache.items() if e["expires_at"] <= now]:
+            _cognito_access_token_cache.pop(cached_token, None)
         _cognito_access_token_cache[token] = {
             "username": username,
             "attributes": attrs,
@@ -1085,11 +1088,23 @@ def _clean_host_url(value) -> str:
     url = str(value or "").strip()
     return "" if url.lower() == "undefined" else url
 
+def _tcp_url_missing_port(check_type, url: str) -> bool:
+    if check_type != "tcp":
+        return False
+    try:
+        return urlparse(url if "://" in url else "tcp://" + url).port is None
+    except ValueError:
+        return True
+
+TCP_PORT_REQUIRED_ERROR = "TCP checks need a port, e.g. example.com:5432"
+
 def _create_host(body: dict) -> dict:
     name = _clean_host_name(body.get("name"))
     url = _clean_host_url(body.get("url"))
     if not name or not url:
         return _json(400, {"error": "'name' and 'url' are required"})
+    if _tcp_url_missing_port(body.get("check_type", "http"), url):
+        return _json(400, {"error": TCP_PORT_REQUIRED_ERROR})
     now  = datetime.now(timezone.utc).isoformat()
     monitor_tier_seconds = int(body.get("monitor_tier_seconds", body.get("check_interval_seconds", 60)))
     target_regions = _normalize_target_regions(body.get("target_regions"))
@@ -1165,6 +1180,11 @@ def _update_host(host_id: str, body: dict) -> dict:
         updates["url"] = _clean_host_url(updates.get("url"))
         if not updates["url"]:
             return _json(400, {"error": "'url' is required"})
+    if ("url" in updates or "check_type" in updates) and _tcp_url_missing_port(
+        updates.get("check_type", existing.get("check_type", "http")),
+        updates.get("url", existing.get("url", "")),
+    ):
+        return _json(400, {"error": TCP_PORT_REQUIRED_ERROR})
     tier_error = _validate_host_monitor_tier(
         int(updates.get("monitor_tier_seconds", existing.get("monitor_tier_seconds", existing.get("check_interval_seconds", 60)))),
         updates.get("target_regions", existing.get("target_regions", [])),
@@ -1175,12 +1195,18 @@ def _update_host(host_id: str, body: dict) -> dict:
     updates["updated_at"] = datetime.now(timezone.utc).isoformat()
     expr   = "SET " + ", ".join(f"#{k} = :{k}" for k in updates)
     _log_dynamodb_write("update_item", HOSTS_TABLE, key={"host_id": host_id}, updates=updates, context="host_update")
-    table.update_item(
-        Key={"host_id": host_id},
-        UpdateExpression=expr,
-        ExpressionAttributeNames={f"#{k}": k for k in updates},
-        ExpressionAttributeValues={f":{k}": v for k, v in updates.items()},
-    )
+    try:
+        table.update_item(
+            Key={"host_id": host_id},
+            UpdateExpression=expr,
+            ExpressionAttributeNames={f"#{k}": k for k in updates},
+            ExpressionAttributeValues={f":{k}": v for k, v in updates.items()},
+            ConditionExpression="attribute_exists(host_id)",
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        return _json(404, {"error": "Host not found"})
     updated_item = table.get_item(Key={"host_id": host_id})["Item"]
     _audit_event(
         "host_update",
@@ -1205,6 +1231,8 @@ def _delete_host(host_id: str) -> dict:
 
     checks_table = db.Table(CHECKS_TABLE)
     hosts_table = db.Table(HOSTS_TABLE)
+    _log_dynamodb_write("delete_item", HOSTS_TABLE, key={"host_id": host_id}, context="host_delete")
+    hosts_table.delete_item(Key={"host_id": host_id})
     deleted_checks = 0
     last_key = None
     while True:
@@ -1220,15 +1248,13 @@ def _delete_host(host_id: str) -> dict:
         if items:
             with checks_table.batch_writer() as batch:
                 for item in items:
-                    _log_dynamodb_write("batch_delete_item", CHECKS_TABLE, key={"host_id": item["host_id"], "checked_at": item["checked_at"]}, context="host_delete_checks")
                     batch.delete_item(Key={"host_id": item["host_id"], "checked_at": item["checked_at"]})
                     deleted_checks += 1
         last_key = result.get("LastEvaluatedKey")
         if not last_key:
             break
 
-    _log_dynamodb_write("delete_item", HOSTS_TABLE, key={"host_id": host_id}, context="host_delete")
-    hosts_table.delete_item(Key={"host_id": host_id})
+    _log_dynamodb_write("batch_delete_item", CHECKS_TABLE, key={"host_id": host_id}, updates={"deleted_checks": deleted_checks}, context="host_delete_checks")
     _audit_event(
         "host_delete",
         actor="admin",
@@ -1239,7 +1265,6 @@ def _delete_host(host_id: str) -> dict:
     return {"statusCode": 204, "headers": {}, "body": ""}
 
 def _get_checks(host_id: str, limit: int = 200) -> dict:
-    from boto3.dynamodb.conditions import Key
     result = _db().Table(CHECKS_TABLE).query(
         KeyConditionExpression=Key("host_id").eq(host_id),
         ScanIndexForward=False,
@@ -1460,12 +1485,19 @@ def _apply_aggregate_updates(db, hosts: list[dict], result_rows: list[dict], run
         set_parts = [f"{name} = {value}" for name, value in zip(expr_names, expr_values)]
 
         _log_dynamodb_write("update_item", HOSTS_TABLE, key={"host_id": host["host_id"]}, updates=update_item, context="orchestration_aggregate")
-        table.update_item(
-            Key={"host_id": host["host_id"]},
-            UpdateExpression="SET " + ", ".join(set_parts),
-            ExpressionAttributeNames=expr_names,
-            ExpressionAttributeValues=expr_values,
-        )
+        try:
+            table.update_item(
+                Key={"host_id": host["host_id"]},
+                UpdateExpression="SET " + ", ".join(set_parts),
+                ExpressionAttributeNames=expr_names,
+                ExpressionAttributeValues=expr_values,
+                ConditionExpression="attribute_exists(host_id)",
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+            _log("info", "orchestration_aggregate_skipped_host_deleted", host_id=host["host_id"], run_id=run_id)
+            continue
 
         if host.get("alert_enabled") and host.get("alert_sns_arn"):
             if aggregate_status == "down" and consecutive_down >= alert_threshold and prev_status != "down":
@@ -1484,6 +1516,7 @@ def _build_region_statuses(host_results: list[dict]) -> dict:
             "status_code": row.get("status_code"),
             "error": row.get("error"),
             "ssl_days_remaining": row.get("ssl_days_remaining"),
+            "ssl_checked_at": row.get("ssl_checked_at"),
         }
     return statuses
 
@@ -2596,7 +2629,6 @@ def _get_dynamodb_data(qs: dict) -> dict:
 
 
 def _purge_checks_older_than(older_than_days: int, max_delete: int) -> dict:
-    from boto3.dynamodb.conditions import Key
 
     if older_than_days < 1:
         return _json(400, {"error": "older_than_days must be at least 1"})

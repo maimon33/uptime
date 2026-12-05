@@ -33,6 +33,11 @@ Shared context for AI tools working on this repo. Keep it current.
 - Public `/` page is cached in-process for 30s (`STATUS_PAGE_CACHE_SECONDS`).
 - Management Lambda has reserved concurrency (`ManagementReservedConcurrency`, default 5; 0 = unreserved).
 - Runtime-created IAM (worker role) stays in `regions.py`, not in the template. Worker role: logs + DynamoDB `PutItem`/`Scan` only.
+- Management role DynamoDB actions must cover every boto3 table call in `src/management/` (`batch_writer` = `BatchWriteItem`); `tests/test_iam.py` enforces this.
+- Host-row `update_item` calls use `attribute_exists(host_id)` so a concurrent orchestrator run or edit cannot recreate a deleted host.
+- Host delete removes the host row first, then its check rows (leftovers expire via TTL if the Lambda times out).
+- Worker checks TLS certificate expiry at most once per 24h per region; the cached value rides on `region_statuses[region].ssl_checked_at`.
+- Worker does not follow redirects when the expected status is 3xx. TCP hosts must include a port (validated on create/update).
 - Public template URL must be path-style (`https://s3.eu-west-1.amazonaws.com/www.maimons.dev/...`); the dotted bucket breaks virtual-hosted TLS.
 
 ## Known issues
@@ -59,3 +64,8 @@ Shared context for AI tools working on this repo. Keep it current.
 - Added pytest suite and a `test` job that gates publishing.
 - Replaced `STATE.md` with this file.
 - Follow-up: make bootstrap template object public; update existing worker role policy; consider CloudFront-aware allowlisting via WAF.
+
+### 2026-12-04 — Fix host delete and review follow-ups (branch `fixes-and-improvements`)
+- Host delete returned 500: the management role lacked `dynamodb:BatchWriteItem` (used by `batch_writer`); "Purge old checks" also failed. Added the action plus an IAM coverage test.
+- Conditional host updates, delete ordering/logging, daily SSL check, 3xx no-redirect, TCP port validation, Cognito cache eviction.
+- Follow-up: apply the template to the live stack (`scripts/deploy-cf-template.sh`) and deploy code (`scripts/deploy-new-version.sh`).

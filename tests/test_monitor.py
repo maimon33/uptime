@@ -1,4 +1,5 @@
 import urllib.error
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 
@@ -33,3 +34,46 @@ def test_host_scan_follows_pagination(monitor):
         result = monitor.handler({"force_check": True}, None)
     assert sorted(r["host_id"] for r in result["results"]) == ["a", "b"]
     assert table.scan.call_args_list[1].kwargs["ExclusiveStartKey"] == {"host_id": "a"}
+
+
+def _ok_response(status=200):
+    resp = mock.MagicMock()
+    resp.__enter__.return_value.status = status
+    return resp
+
+
+def _host_with_ssl(monitor, checked_at):
+    return {
+        "url": "https://example.com",
+        "region_statuses": {monitor.MONITOR_REGION: {"ssl_days_remaining": 40, "ssl_checked_at": checked_at}},
+    }
+
+
+def test_ssl_expiry_reused_within_a_day(monitor):
+    recent = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    with mock.patch.object(monitor.urllib.request, "urlopen", return_value=_ok_response()), \
+         mock.patch.object(monitor, "_ssl_days_remaining") as ssl_check:
+        result = monitor._check_http(_host_with_ssl(monitor, recent))
+    ssl_check.assert_not_called()
+    assert result["ssl_days_remaining"] == 40
+    assert result["ssl_checked_at"] == recent
+
+
+def test_ssl_expiry_refreshed_after_a_day(monitor):
+    stale = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+    with mock.patch.object(monitor.urllib.request, "urlopen", return_value=_ok_response()), \
+         mock.patch.object(monitor, "_ssl_days_remaining", return_value=30):
+        result = monitor._check_http(_host_with_ssl(monitor, stale))
+    assert result["ssl_days_remaining"] == 30
+    assert result["ssl_checked_at"] != stale
+
+
+def test_expected_redirect_is_not_followed(monitor):
+    opener = mock.Mock()
+    opener.open.side_effect = _http_error(301)
+    with mock.patch.object(monitor.urllib.request, "build_opener", return_value=opener) as build, \
+         mock.patch.object(monitor.urllib.request, "urlopen") as urlopen:
+        result = monitor._check_http({"url": "http://example.com", "expected_status_code": 301})
+    assert monitor._NoRedirect in build.call_args.args
+    urlopen.assert_not_called()
+    assert result["status"] == "up"
