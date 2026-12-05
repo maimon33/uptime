@@ -91,3 +91,8 @@ Shared context for AI tools working on this repo. Keep it current.
 - Decisions: destinations are global (Notifications tab), hosts only toggle channels; channel fields stay hidden until the channel's toggle is on; URLs must be https.
 - Audit event renamed from `sns_alert_publish` to `alert_sent` (older audit rows keep the old name).
 - Follow-up: ~~no "send test alert" button yet~~ (added: `POST /api/notifications/test` with the form's unsaved URL/secret; audited as `alert_test_sent`).
+
+### 2026-12-05 — Fix admin tab switching (PANES regression)
+- PR #5's Cognito removal deleted JS functions by cutting from one function to the next, which also removed the top-level `const PANES` between them; every tab switch threw `ReferenceError`.
+- Restored `PANES` (without `account`). Added `tests/test_admin_js.py`, which runs the rendered admin JS in node with a stub DOM and opens every tab, failing on any ReferenceError. `node --check` alone only catches syntax errors.
+- Deploy only after the `main` CI run finishes: `deploy-new-version.sh` and CI publish to the same `staging/<sha>/` path and collide if run together.
