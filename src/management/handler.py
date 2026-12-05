@@ -645,6 +645,9 @@ def _route_api(method: str, path: str, event: dict) -> dict:
             mode = "cloudflare_access" if _is_cloudflare_mode() else "password"
             return _json(200, {"ok": True, "mode": mode})
 
+    if resource == "notifications" and rid == "test" and method == "POST":
+        return _send_test_notification(body)
+
     if resource == "debug" and rid == "version":
         if method == "GET":
             return _json(200, _build_info())
@@ -1456,6 +1459,27 @@ def _send_alert(host: dict, host_results: list[dict], event_type: str) -> None:
         except Exception as exc:
             _audit_event("alert_sent", status="error", error=str(exc), **audit)
             print(f"[alerts] {channel} failed for {host['name']}: {exc}")
+
+
+def _send_test_notification(body: dict) -> dict:
+    channel = body.get("channel")
+    url = str(body.get("url") or "").strip()
+    if channel not in ("slack", "webhook"):
+        return _json(400, {"error": "channel must be slack or webhook"})
+    if not url.startswith("https://"):
+        return _json(400, {"error": "Enter an https:// URL first"})
+    message = "This is a test alert from Uptime. If you can read this, the channel works."
+    try:
+        if channel == "slack":
+            _post_json(url, {"text": f"*[TEST] Uptime*\n{message}"})
+        else:
+            payload = {"event": "TEST", "time": datetime.now(timezone.utc).isoformat(), "subject": "[TEST] Uptime", "message": message, "regions": []}
+            _post_json(url, payload, str(body.get("secret") or ""))
+    except Exception as exc:
+        _audit_event("alert_test_sent", status="error", actor="admin", channel=channel, error=str(exc))
+        return _json(502, {"error": f"Test {channel} alert failed: {exc}"})
+    _audit_event("alert_test_sent", actor="admin", channel=channel)
+    return _json(200, {"ok": True})
 
 
 def _post_json(url: str, payload: dict, secret: str = "") -> None:
@@ -4674,6 +4698,7 @@ strong{{color:#f8fafc}}
         <input id="n-slack-url" type="password" autocomplete="off" placeholder="https://hooks.slack.com/services/...">
         <div class="hint">Create one under Slack &rarr; Apps &rarr; Incoming Webhooks; it posts to the channel you pick there.</div>
       </div>
+      <button class="btn btn-ghost btn-sm" type="button" onclick="testChannel('slack')" style="margin-bottom:12px">Send test</button>
     </div>
     <div class="form-group">
       <label class="toggle"><input type="checkbox" id="n-webhook-enabled" onchange="toggleChannelFields()"> Webhook</label>
@@ -4691,6 +4716,7 @@ strong{{color:#f8fafc}}
           <div class="hint">When set, requests carry <code>X-Uptime-Signature: sha256=&lt;HMAC of body&gt;</code>.</div>
         </div>
       </div>
+      <button class="btn btn-ghost btn-sm" type="button" onclick="testChannel('webhook')" style="margin-bottom:12px">Send test</button>
     </div>
     <button class="btn btn-primary" onclick="saveNotificationSettings()">Save Channels</button>
   </div>
@@ -6010,6 +6036,15 @@ async function openEditHost(h) {{
   document.getElementById('m-public-link-group').style.display = h.public_link_enabled ? '' : 'none';
   renderTargetRegions(h.target_regions || []);
   document.getElementById('host-modal').classList.add('open');
+}}
+
+async function testChannel(channel) {{
+  const body = channel === 'slack'
+    ? {{channel, url: document.getElementById('n-slack-url').value}}
+    : {{channel, url: document.getElementById('n-webhook-url').value, secret: document.getElementById('n-webhook-secret').value}};
+  const res = await api('/api/notifications/test', {{method:'POST', body: JSON.stringify(body)}});
+  if (res.error) {{ toast(res.error, true); return; }}
+  toast('Test ' + channel + ' alert sent');
 }}
 
 function toggleChannelFields() {{
