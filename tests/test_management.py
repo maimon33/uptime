@@ -202,3 +202,86 @@ def test_cloudflare_ranges_fall_back_when_fetch_fails(mgmt):
          mock.patch.object(mgmt.urllib.request, "urlopen", side_effect=OSError("offline")):
         networks = mgmt._cloudflare_network_list()
     assert len(networks) == len(mgmt.CLOUDFLARE_FALLBACK_CIDRS)
+
+
+ALERT_SETTINGS = {
+    "notifications_slack_enabled": True,
+    "notifications_slack_webhook_url": "https://hooks.slack.com/services/T/B/X",
+    "notifications_webhook_enabled": True,
+    "notifications_webhook_url": "https://example.com/hook",
+    "notifications_webhook_secret": "shh",
+}
+ALERT_HOST = {
+    "host_id": "h1", "name": "api", "url": "https://api.example.com",
+    "alert_enabled": True, "alert_sns_arn": "arn:aws:sns:us-east-1:123456789012:t",
+    "alert_slack": True, "alert_webhook": True,
+}
+
+
+def _send(mgmt, host=ALERT_HOST, settings=ALERT_SETTINGS, urlopen_side_effect=None):
+    posted = []
+
+    def fake_urlopen(request, timeout):
+        posted.append(request)
+        if urlopen_side_effect and urlopen_side_effect(request):
+            raise OSError("boom")
+        return mock.MagicMock()
+
+    sns = mock.Mock()
+    with mock.patch.object(mgmt, "_load_settings_item", return_value=dict(settings)), \
+         mock.patch.object(mgmt, "_sns_client", return_value=sns), \
+         mock.patch.object(mgmt, "_audit_event") as audit, \
+         mock.patch.object(mgmt.urllib.request, "urlopen", side_effect=fake_urlopen):
+        mgmt._send_alert(host, _rows("down"), "DOWN")
+    return sns, posted, audit
+
+
+def test_alert_fans_out_to_all_channels(mgmt):
+    sns, posted, _ = _send(mgmt)
+    sns.publish.assert_called_once()
+    slack, hook = posted
+    assert slack.full_url == ALERT_SETTINGS["notifications_slack_webhook_url"]
+    assert json.loads(slack.data)["text"].startswith("*[DOWN] api*")
+    body = json.loads(hook.data)
+    assert body["event"] == "DOWN" and body["host_id"] == "h1" and body["regions"][0]["status"] == "down"
+    expected = "sha256=" + mgmt.hmac.new(b"shh", hook.data, mgmt.hashlib.sha256).hexdigest()
+    assert hook.get_header("X-uptime-signature") == expected
+
+
+def test_webhook_unsigned_without_secret(mgmt):
+    _, posted, _ = _send(mgmt, settings={**ALERT_SETTINGS, "notifications_webhook_secret": ""})
+    assert posted[1].get_header("X-uptime-signature") is None
+
+
+def test_failed_channel_does_not_block_others(mgmt):
+    sns, posted, audit = _send(mgmt, urlopen_side_effect=lambda r: "slack" in r.full_url)
+    assert len(posted) == 2
+    statuses = {c.kwargs["channel"]: c.kwargs.get("status", "ok") for c in audit.call_args_list}
+    assert statuses == {"sns": "ok", "slack": "error", "webhook": "ok"}
+
+
+def test_globally_disabled_channels_are_skipped(mgmt):
+    settings = {**ALERT_SETTINGS, "notifications_slack_enabled": False, "notifications_webhook_url": ""}
+    sns, posted, _ = _send(mgmt, settings=settings)
+    sns.publish.assert_called_once()
+    assert posted == []
+
+
+def test_host_has_alerts(mgmt):
+    assert mgmt._host_has_alerts({"alert_slack": True})
+    assert mgmt._host_has_alerts({"alert_enabled": True, "alert_sns_arn": "arn"})
+    assert not mgmt._host_has_alerts({"alert_enabled": True, "alert_sns_arn": ""})
+
+
+def test_channel_urls_must_be_https(mgmt):
+    with mock.patch.object(mgmt, "_load_settings_item", return_value={}), mock.patch.object(mgmt, "_save_settings_item"):
+        assert mgmt._update_settings({"notifications_webhook_url": "http://example.com"})["statusCode"] == 400
+        assert mgmt._update_settings({"notifications_webhook_url": "https://example.com"})["statusCode"] == 200
+
+
+def test_settings_log_redacts_channel_secrets(mgmt):
+    with mock.patch.object(mgmt, "_db"), mock.patch.object(mgmt, "_log_dynamodb_write") as log_write:
+        mgmt._save_settings_item(dict(ALERT_SETTINGS))
+    logged = log_write.call_args.kwargs["item"]
+    assert logged["notifications_slack_webhook_url"] == "***"
+    assert logged["notifications_webhook_secret"] == "***"

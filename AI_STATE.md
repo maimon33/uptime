@@ -30,6 +30,7 @@ Shared context for AI tools working on this repo. Keep it current.
 - Soft-fail: status flips to down and alerts only after `alert_after_consecutive_failures` (default 2) consecutive down runs. First confirmed down alerts even from `unknown`.
 - Admin auth: bearer token only (`Authorization` header); no `?key=` query auth. Query strings are not logged.
 - Admin IP allowlist (`ADMIN_ALLOWED_IP_CIDRS`) checks only `requestContext.http.sourceIp`. Forwarding headers are ignored, so through the optional app-created CloudFront custom domain the allowlist sees edge IPs (use WAF there).
+- Alert channels: per host `alert_enabled`+`alert_sns_arn` (SNS), `alert_slack`, `alert_webhook`; Slack/webhook URLs and the webhook signing secret are global settings (`notifications_slack_*`, `notifications_webhook_*`) and a channel only sends when also enabled globally. `_send_alert` fans out per channel; one failure does not block others; each send is audited as `alert_sent` with `channel`. Channel URLs/secret are redacted in settings write logs (`SECRET_SETTINGS`).
 - Cloudflare mode (`CLOUDFLARE_ORIGIN_SECRET` / `CloudflareOriginSecret`, empty = off): `/admin` and `/api/*` require a Cloudflare source IP **and** a matching `X-Origin-Secret` header; passing requests are authenticated (Cloudflare Access is the login), and direct Function URL admin access, bearer token included, is blocked. Only then is `CF-Connecting-IP` trusted, and the IP allowlist applies to it; through the Worker that IP is unreliable, so the allowlist is left empty. Setup and recovery: `docs/authentication.md` Option 3.
 - `deploy-cf-template.sh` reuses previous values only for parameters the stack already has; an empty `CF_ADMIN_ALLOWED_IP_CIDRS=` or `CF_CLOUDFLARE_ORIGIN_SECRET=` clears that parameter.
 - API 500s return only `{error, request_id}`; tracebacks go to CloudWatch logs.
@@ -47,7 +48,7 @@ Shared context for AI tools working on this repo. Keep it current.
 
 - Deploy gap: CI (`.github/workflows/publish.yml`) only tests and publishes artifacts/templates; the live stack is updated only when someone runs `scripts/deploy-new-version.sh` (code) or `scripts/deploy-cf-template.sh` (template) manually.
 - Existing `uptime-monitor` roles keep the old broader policy; `regions.py` only writes the policy when it creates the role.
-- Notification settings (quiet hours, reminders, sleep, TTL) are stored but mostly not enforced; alerts are transition-only to the per-host SNS topic.
+- Notification settings (quiet hours, reminders, sleep, TTL) are stored but mostly not enforced; alerts are transition-only (DOWN / RECOVERED).
 - Metrics roadmap (runtime/RAM/execution per region) is not implemented beyond check history and latency.
 - Custom-domain rollout (ACM + CloudFront) never edits DNS; the app prints the records to create.
 - Anonymous GET of the public bootstrap template currently returns 403, so the README one-click link fails until the object is made public.
@@ -84,3 +85,9 @@ Shared context for AI tools working on this repo. Keep it current.
 - Deleted the unused CloudFront distribution and ACM certificate for `uptime.maimons.dev`; reset custom-domain settings. The ACM validation CNAME in Cloudflare DNS must be removed by hand.
 - Removed Cognito end to end: template parameters/resources/IAM/outputs, server auth and `/api/account` + `/api/cognito/*`, the Account tab, login challenge UI, cost-estimator Cognito line, helper scripts. Admin auth is now admin token or Cloudflare Access only.
 - `terraform/` still mentions Cognito; it is unmaintained and was left alone.
+
+### 2026-12-05 — Slack and webhook alert channels
+- Added Slack (incoming webhook) and generic webhook (JSON POST, optional HMAC-SHA256 `X-Uptime-Signature`) alongside SNS.
+- Decisions: destinations are global (Notifications tab), hosts only toggle channels; channel fields stay hidden until the channel's toggle is on; URLs must be https.
+- Audit event renamed from `sns_alert_publish` to `alert_sent` (older audit rows keep the old name).
+- Follow-up: no "send test alert" button yet.
