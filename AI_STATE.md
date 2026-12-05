@@ -90,4 +90,4 @@ Shared context for AI tools working on this repo. Keep it current.
 - Added Slack (incoming webhook) and generic webhook (JSON POST, optional HMAC-SHA256 `X-Uptime-Signature`) alongside SNS.
 - Decisions: destinations are global (Notifications tab), hosts only toggle channels; channel fields stay hidden until the channel's toggle is on; URLs must be https.
 - Audit event renamed from `sns_alert_publish` to `alert_sent` (older audit rows keep the old name).
-- Follow-up: no "send test alert" button yet.
+- Follow-up: ~~no "send test alert" button yet~~ (added: `POST /api/notifications/test` with the form's unsaved URL/secret; audited as `alert_test_sent`).

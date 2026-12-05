@@ -285,3 +285,42 @@ def test_settings_log_redacts_channel_secrets(mgmt):
     logged = log_write.call_args.kwargs["item"]
     assert logged["notifications_slack_webhook_url"] == "***"
     assert logged["notifications_webhook_secret"] == "***"
+
+
+def _test_notification(mgmt, body, urlopen_error=None):
+    posted = []
+
+    def fake_urlopen(request, timeout):
+        posted.append(request)
+        if urlopen_error:
+            raise urlopen_error
+        return mock.MagicMock()
+
+    with mock.patch.object(mgmt, "_audit_event"), \
+         mock.patch.object(mgmt.urllib.request, "urlopen", side_effect=fake_urlopen):
+        response = mgmt._route_api("POST", "/api/notifications/test", {"body": json.dumps(body)})
+    return response, posted
+
+
+def test_test_notification_slack(mgmt):
+    response, posted = _test_notification(mgmt, {"channel": "slack", "url": "https://hooks.slack.com/x"})
+    assert response["statusCode"] == 200
+    assert "[TEST]" in json.loads(posted[0].data)["text"]
+
+
+def test_test_notification_webhook_is_signed(mgmt):
+    response, posted = _test_notification(mgmt, {"channel": "webhook", "url": "https://example.com/h", "secret": "k"})
+    assert response["statusCode"] == 200
+    assert json.loads(posted[0].data)["event"] == "TEST"
+    assert posted[0].get_header("X-uptime-signature").startswith("sha256=")
+
+
+def test_test_notification_rejects_bad_input(mgmt):
+    assert _test_notification(mgmt, {"channel": "slack", "url": "http://x"})[0]["statusCode"] == 400
+    assert _test_notification(mgmt, {"channel": "sms", "url": "https://x"})[0]["statusCode"] == 400
+
+
+def test_test_notification_reports_failure(mgmt):
+    response, _ = _test_notification(mgmt, {"channel": "slack", "url": "https://hooks.slack.com/x"}, OSError("refused"))
+    assert response["statusCode"] == 502
+    assert "refused" in json.loads(response["body"])["error"]

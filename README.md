@@ -134,6 +134,8 @@ Webhook requests are a JSON POST:
  "regions": [{"region": "il-central-1", "status": "down", "latency_ms": 0, "status_code": 503, "error": "..."}]}
 ```
 
+Use **Send test** in each channel's section to check the URL before saving (test payloads have `"event": "TEST"`).
+
 If a signing secret is set, verify `X-Uptime-Signature: sha256=<hex>` as
 HMAC-SHA256 of the raw request body with that secret.
 
