@@ -14,6 +14,7 @@ Shared context for AI tools working on this repo. Keep it current.
 - `src/monitor/handler.py` — regional worker: scans enabled hosts, runs HTTP/TCP checks, writes check rows to the home-region checks table, returns per-host results to the orchestrator.
 - `src/management/_monitor_handler.py` — generated copy of the worker bundled by `scripts/package.sh` (gitignored). Never edit directly.
 - `cloudformation/uptime-bootstrap.yaml` — supported home-region stack. `uptime-artifacts.yaml` — artifact bucket.
+- `cloudflare/worker.js` — Cloudflare Worker that proxies the custom domain to the Function URL and adds `X-Origin-Secret` (Host rewrite is Enterprise-only, so a Worker is required). Deployed by hand in the Cloudflare dashboard.
 - `terraform/` — unmaintained, drifted from CFN (SSM admin key vs Secrets Manager). Do not treat as a source of truth.
 - `scripts/deploy-new-version.sh` — publishes artifacts and updates the live management Lambda + all workers.
 - `scripts/deploy-cf-template.sh` — applies template changes to an existing stack.
@@ -29,6 +30,8 @@ Shared context for AI tools working on this repo. Keep it current.
 - Soft-fail: status flips to down and alerts only after `alert_after_consecutive_failures` (default 2) consecutive down runs. First confirmed down alerts even from `unknown`.
 - Admin auth: bearer token only (`Authorization` header); no `?key=` query auth. Query strings are not logged.
 - Admin IP allowlist (`ADMIN_ALLOWED_IP_CIDRS`) checks only `requestContext.http.sourceIp`. Forwarding headers are ignored, so through the optional app-created CloudFront custom domain the allowlist sees edge IPs (use WAF there).
+- Cloudflare mode (`CLOUDFLARE_ORIGIN_SECRET` / `CloudflareOriginSecret`, empty = off): `/admin` and `/api/*` require a Cloudflare source IP **and** a matching `X-Origin-Secret` header; passing requests are authenticated (Cloudflare Access is the login), and direct Function URL admin access, bearer token included, is blocked. Only then is `CF-Connecting-IP` trusted, and the IP allowlist applies to it; through the Worker that IP is unreliable, so the allowlist is left empty. Setup and recovery: `docs/authentication.md` Option 3.
+- `deploy-cf-template.sh` reuses previous values only for parameters the stack already has; an empty `CF_ADMIN_ALLOWED_IP_CIDRS=` or `CF_CLOUDFLARE_ORIGIN_SECRET=` clears that parameter.
 - API 500s return only `{error, request_id}`; tracebacks go to CloudWatch logs.
 - Public `/` page is cached in-process for 30s (`STATUS_PAGE_CACHE_SECONDS`).
 - Management Lambda has reserved concurrency (`ManagementReservedConcurrency`, default 5; 0 = unreserved).
@@ -69,3 +72,10 @@ Shared context for AI tools working on this repo. Keep it current.
 - Host delete returned 500: the management role lacked `dynamodb:BatchWriteItem` (used by `batch_writer`); "Purge old checks" also failed. Added the action plus an IAM coverage test.
 - Conditional host updates, delete ordering/logging, daily SSL check, 3xx no-redirect, TCP port validation, Cognito cache eviction.
 - Follow-up: apply the template to the live stack (`scripts/deploy-cf-template.sh`) and deploy code (`scripts/deploy-new-version.sh`).
+
+### 2026-12-04 — Cloudflare Access mode for admin
+- Deploying the hardening changes blocked `/admin` via the CloudFront custom domain (allowlist saw edge IPs). Decided to move admin behind Cloudflare Access instead.
+- Added `CloudflareOriginSecret` parameter and the Cloudflare origin gate (IP range + secret header); admin UI skips the token prompt in this mode.
+- Decisions: Access is the only admin login in this mode; direct Function URL admin is blocked; secret is a NoEcho parameter in a Lambda env var (readable by anyone who can view the function config).
+- Live since 2026-12-04: `uptime.maimons.dev` → Cloudflare (proxied) → Worker `uptime-proxy` → Function URL; Access app on `/admin` and `/api` (team `muddy-violet-0950`); secret set; IP allowlist cleared. The old CloudFront distribution is unused.
+- Follow-up: remove the unused CloudFront distribution (keep the `uptime` DNS record), remove Cognito and the CloudFront/ACM custom-domain code; move scripts to Access service tokens; optionally verify the Access JWT in the Lambda.

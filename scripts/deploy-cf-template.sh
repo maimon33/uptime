@@ -38,6 +38,7 @@ Environment overrides:
 
   CF_ADMIN_ALLOWED_IP_CIDRS
     Optional comma-separated IP allowlist for /admin and /api.
+    Set to an empty value (CF_ADMIN_ALLOWED_IP_CIDRS=) to clear it.
 
   CF_COGNITO_MANAGED_DOMAIN_PREFIX
     Optional Cognito managed domain prefix override.
@@ -48,6 +49,11 @@ Environment overrides:
   CF_COGNITO_MFA_MODE
     Optional Cognito MFA mode override.
     Allowed values: OFF, OPTIONAL, ON
+
+  CF_CLOUDFLARE_ORIGIN_SECRET
+    Optional shared secret Cloudflare sends in the X-Origin-Secret header.
+    When set on the stack, /admin and /api only accept requests through Cloudflare.
+    Set to an empty value (CF_CLOUDFLARE_ORIGIN_SECRET=) to turn Cloudflare mode off.
 
 What it does:
   - Uses the local bootstrap template by default.
@@ -88,7 +94,8 @@ TEMPLATE_URL="https://s3.amazonaws.com/${TEMPLATE_BUCKET}/${PREFIX_ROOT}/cloudfo
 LOCAL_TEMPLATE_FILE="$(cd "$(dirname "$0")/.." && pwd)/cloudformation/uptime-bootstrap.yaml"
 
 STACK_EXISTS=0
-if aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK_NAME" >/dev/null 2>&1; then
+EXISTING_PARAM_KEYS=""
+if EXISTING_PARAM_KEYS="$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK_NAME" --query 'Stacks[0].Parameters[].ParameterKey' --output text 2>/dev/null)"; then
   STACK_EXISTS=1
 fi
 
@@ -111,13 +118,14 @@ case "$TEMPLATE_SOURCE" in
     ;;
 esac
 
-python3 - "$PARAMS_FILE" "$STACK_EXISTS" <<'PY'
+python3 - "$PARAMS_FILE" "$STACK_EXISTS" "$EXISTING_PARAM_KEYS" <<'PY'
 import json
 import os
 import sys
 
 path = sys.argv[1]
 stack_exists = sys.argv[2] == "1"
+existing_keys = set(sys.argv[3].split())
 
 mapping = [
     ("AdminApiKey", "CF_ADMIN_API_KEY"),
@@ -126,14 +134,17 @@ mapping = [
     ("CognitoManagedDomainPrefix", "CF_COGNITO_MANAGED_DOMAIN_PREFIX"),
     ("CognitoAllowedEmailDomain", "CF_COGNITO_ALLOWED_EMAIL_DOMAIN"),
     ("CognitoMfaMode", "CF_COGNITO_MFA_MODE"),
+    ("CloudflareOriginSecret", "CF_CLOUDFLARE_ORIGIN_SECRET"),
 ]
+
+clearable = {"AdminAllowedIpCidrs", "CloudflareOriginSecret"}
 
 params = []
 for key, env_name in mapping:
     value = os.environ.get(env_name)
-    if value is not None and value != "":
+    if value is not None and (value != "" or key in clearable):
         params.append({"ParameterKey": key, "ParameterValue": value})
-    elif stack_exists:
+    elif stack_exists and key in existing_keys:
         params.append({"ParameterKey": key, "UsePreviousValue": True})
 
 with open(path, "w", encoding="utf-8") as handle:
@@ -151,7 +162,7 @@ for item in params:
     key = item["ParameterKey"]
     if item.get("UsePreviousValue"):
         print(f"    - {key}=<previous>")
-    elif key == "AdminApiKey":
+    elif key in ("AdminApiKey", "CloudflareOriginSecret"):
         print(f"    - {key}=***")
     else:
         print(f"    - {key}={item.get('ParameterValue', '')}")

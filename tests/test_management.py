@@ -166,3 +166,46 @@ def test_cognito_cache_evicts_expired_tokens(mgmt):
     mgmt._cache_cognito_identity("old", "u", {}, ttl_seconds=-1)
     mgmt._cache_cognito_identity("new", "u", {})
     assert set(mgmt._cognito_access_token_cache) == {"new"}
+
+
+CF_IP = "104.16.0.10"
+
+
+def _cloudflare(mgmt):
+    return mock.patch.multiple(mgmt, CLOUDFLARE_ORIGIN_SECRET="s3cret", _cloudflare_networks=[
+        mgmt.ipaddress.ip_network(c) for c in mgmt.CLOUDFLARE_FALLBACK_CIDRS
+    ])
+
+
+def test_cloudflare_mode_requires_cloudflare_ip_and_secret(mgmt):
+    ok = mgmt._json(200, {"ok": True})
+    with _cloudflare(mgmt), mock.patch.object(mgmt, "_route_api", return_value=ok):
+        assert mgmt.handler(_event(headers={"x-origin-secret": "s3cret"}, source_ip=CF_IP), None)["statusCode"] == 200
+        assert mgmt.handler(_event(headers={"x-origin-secret": "s3cret"}), None)["statusCode"] == 403
+        assert mgmt.handler(_event(headers={"x-origin-secret": "wrong"}, source_ip=CF_IP), None)["statusCode"] == 403
+        assert mgmt.handler(_event(source_ip=CF_IP), None)["statusCode"] == 403
+        assert mgmt.handler(_event(path="/admin", source_ip="203.0.113.5"), None)["statusCode"] == 403
+
+
+def test_cloudflare_mode_blocks_direct_admin_token(mgmt):
+    with _cloudflare(mgmt), mock.patch.object(mgmt, "_get_admin_key", return_value="secret"), \
+         mock.patch.object(mgmt, "_route_api", return_value=mgmt._json(200, {"ok": True})):
+        assert mgmt.handler(_event(headers={"authorization": "Bearer secret"}), None)["statusCode"] == 403
+
+
+def test_cloudflare_mode_allowlist_uses_connecting_ip(mgmt):
+    headers = {"x-origin-secret": "s3cret", "cf-connecting-ip": "198.51.100.7"}
+    with _cloudflare(mgmt), mock.patch.object(mgmt, "ADMIN_ALLOWED_IP_CIDRS", ["198.51.100.0/24"]):
+        assert mgmt._admin_ip_allowed(_event(headers=headers, source_ip=CF_IP))
+        assert not mgmt._admin_ip_allowed(_event(headers={**headers, "cf-connecting-ip": "203.0.113.9"}, source_ip=CF_IP))
+
+
+def test_connecting_ip_header_ignored_outside_cloudflare(mgmt):
+    assert mgmt._client_ip(_event(headers={"cf-connecting-ip": "198.51.100.7"})) == "203.0.113.5"
+
+
+def test_cloudflare_ranges_fall_back_when_fetch_fails(mgmt):
+    with mock.patch.object(mgmt, "_cloudflare_networks", None), \
+         mock.patch.object(mgmt.urllib.request, "urlopen", side_effect=OSError("offline")):
+        networks = mgmt._cloudflare_network_list()
+    assert len(networks) == len(mgmt.CLOUDFLARE_FALLBACK_CIDRS)

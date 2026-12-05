@@ -38,6 +38,7 @@ import os
 from pathlib import Path
 import time
 import traceback
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
@@ -160,6 +161,17 @@ RETENTION_DAYS  = int(os.environ.get("RETENTION_DAYS", "90"))
 READ_ONLY_MODE  = str(os.environ.get("READ_ONLY_MODE", "")).strip().lower() in {"1", "true", "yes", "on"}
 ADMIN_ALLOWED_IP_CIDRS = [cidr.strip() for cidr in os.environ.get("ADMIN_ALLOWED_IP_CIDRS", "").split(",") if cidr.strip()]
 ADMIN_AUTH_MODE = (os.environ.get("ADMIN_AUTH_MODE", "password") or "password").strip().lower()
+CLOUDFLARE_ORIGIN_SECRET = (os.environ.get("CLOUDFLARE_ORIGIN_SECRET", "") or "").strip()
+CLOUDFLARE_ORIGIN_SECRET_HEADER = "x-origin-secret"
+CLOUDFLARE_IPS_URL = "https://api.cloudflare.com/client/v4/ips"
+CLOUDFLARE_FALLBACK_CIDRS = [
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
+    "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
+    "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32",
+    "2a06:98c0::/29", "2c0f:f248::/32",
+]
+_cloudflare_networks = None
 COGNITO_USER_POOL_ID = (os.environ.get("COGNITO_USER_POOL_ID", "") or "").strip()
 COGNITO_USER_POOL_CLIENT_ID = (os.environ.get("COGNITO_USER_POOL_CLIENT_ID", "") or "").strip()
 COGNITO_USER_POOL_DOMAIN = (os.environ.get("COGNITO_USER_POOL_DOMAIN", "") or "").strip()
@@ -271,6 +283,9 @@ def handler(event, context):
             return _serve_demo_page()
 
         if path == "/admin":
+            if _is_cloudflare_mode() and not _via_cloudflare(event):
+                _log("warn", "admin_not_via_cloudflare", path=path, source_ip=_source_ip(event))
+                return _html(403, "<h1>403 Forbidden</h1><p>Admin is only available through Cloudflare.</p>")
             if not _admin_ip_allowed(event):
                 _log("warn", "admin_ip_blocked", path=path, client_ip=_client_ip(event), allowed_cidrs=ADMIN_ALLOWED_IP_CIDRS)
                 return _html(403, "<h1>403 Forbidden</h1><p>Admin access from this IP is not allowed.</p>")
@@ -278,6 +293,9 @@ def handler(event, context):
             return _html(200, _admin_page())
 
         if path.startswith("/api/"):
+            if _is_cloudflare_mode() and not _via_cloudflare(event):
+                _log("warn", "api_not_via_cloudflare", method=method, path=path, source_ip=_source_ip(event))
+                return _json(403, {"error": "Admin API is only available through Cloudflare."})
             if not _admin_ip_allowed(event):
                 _log("warn", "api_ip_blocked", method=method, path=path, client_ip=_client_ip(event), allowed_cidrs=ADMIN_ALLOWED_IP_CIDRS)
                 return _json(403, {"error": "Admin access from this IP is not allowed."})
@@ -395,8 +413,43 @@ def _log_request(event: dict, method: str, path: str) -> None:
     )
 
 
-def _client_ip(event: dict) -> str:
+def _source_ip(event: dict) -> str:
     return (((event.get("requestContext") or {}).get("http") or {}).get("sourceIp") or "").strip()
+
+
+def _client_ip(event: dict) -> str:
+    if _is_cloudflare_mode() and _via_cloudflare(event):
+        return ((event.get("headers") or {}).get("cf-connecting-ip") or "").strip() or _source_ip(event)
+    return _source_ip(event)
+
+
+def _is_cloudflare_mode() -> bool:
+    return bool(CLOUDFLARE_ORIGIN_SECRET)
+
+
+def _cloudflare_network_list() -> list:
+    global _cloudflare_networks
+    if _cloudflare_networks is None:
+        cidrs = CLOUDFLARE_FALLBACK_CIDRS
+        try:
+            with urllib.request.urlopen(CLOUDFLARE_IPS_URL, timeout=3) as resp:
+                result = json.load(resp)["result"]
+            cidrs = result["ipv4_cidrs"] + result["ipv6_cidrs"]
+        except Exception as exc:
+            _log("warn", "cloudflare_ips_fetch_failed", error=str(exc))
+        _cloudflare_networks = [ipaddress.ip_network(cidr) for cidr in cidrs]
+    return _cloudflare_networks
+
+
+def _via_cloudflare(event: dict) -> bool:
+    secret = ((event.get("headers") or {}).get(CLOUDFLARE_ORIGIN_SECRET_HEADER) or "").encode()
+    if not hmac.compare_digest(secret, CLOUDFLARE_ORIGIN_SECRET.encode()):
+        return False
+    try:
+        source = ipaddress.ip_address(_source_ip(event))
+    except ValueError:
+        return False
+    return any(source in network for network in _cloudflare_network_list())
 
 
 def _admin_ip_allowed(event: dict) -> bool:
@@ -606,6 +659,11 @@ def _cognito_identity_from_access_token(token: str, *, use_cache: bool = True) -
 
 
 def _auth_context(event: dict) -> dict:
+    if _is_cloudflare_mode():
+        if not _via_cloudflare(event):
+            return {"ok": False, "mode": "cloudflare_access", "token": ""}
+        email = (event.get("headers") or {}).get("cf-access-authenticated-user-email", "")
+        return {"ok": True, "mode": "cloudflare_access", "token": "", "identity": {"username": email}}
     token = _extract_bearer_token(event)
     if not token:
         return {"ok": False, "mode": "missing", "token": ""}
@@ -968,7 +1026,8 @@ def _route_api(method: str, path: str, event: dict) -> dict:
     # ── /api/settings ─────────────────────────────────────────────────────────
     if resource == "auth":
         if method == "GET":
-            return _json(200, {"ok": True, "mode": "cognito" if _is_cognito_enabled() else "password"})
+            mode = "cloudflare_access" if _is_cloudflare_mode() else ("cognito" if _is_cognito_enabled() else "password")
+            return _json(200, {"ok": True, "mode": mode})
 
     if resource == "account":
         if method == "GET":
@@ -4447,6 +4506,7 @@ def _admin_page() -> str:
     auth_config = {
         "mode": "cognito" if cognito_enabled else "password",
         "cognito_enabled": cognito_enabled,
+        "cloudflare_access": _is_cloudflare_mode(),
         "cognito_domain": COGNITO_USER_POOL_DOMAIN,
         "allowed_email_domain": COGNITO_ALLOWED_EMAIL_DOMAIN,
     }
@@ -5743,7 +5803,7 @@ function hideAuthGate() {{
 }}
 
 async function ensureAuthed() {{
-  if (!COGNITO_TOKEN && !KEY) {{
+  if (!AUTH_CONFIG.cloudflare_access && !COGNITO_TOKEN && !KEY) {{
     showAuthGate(AUTH_CONFIG.cognito_enabled ? 'Sign in with Cognito to continue.' : 'Enter the admin token to continue.');
     return false;
   }}
