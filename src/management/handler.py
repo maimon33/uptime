@@ -191,6 +191,11 @@ _SETTINGS_DEFAULTS = {
     "notifications_quiet_hours_end": "",
     "notifications_sleep_until": "",
     "notifications_mute_during_maintenance": True,
+    "notifications_slack_enabled": False,
+    "notifications_slack_webhook_url": "",
+    "notifications_webhook_enabled": False,
+    "notifications_webhook_url": "",
+    "notifications_webhook_secret": "",
     "display_timezone": os.environ.get("DISPLAY_TIMEZONE", "UTC"),
     "custom_domain_name": "",
     "custom_domain_origin_url": "",
@@ -781,6 +786,8 @@ def _create_host(body: dict) -> dict:
         "enabled":                bool(body.get("enabled", True)),
         "alert_enabled":          bool(body.get("alert_enabled", False)),
         "alert_sns_arn":          body.get("alert_sns_arn", "") or None,
+        "alert_slack":            bool(body.get("alert_slack", False)),
+        "alert_webhook":          bool(body.get("alert_webhook", False)),
         "show_on_status_page":    bool(body.get("show_on_status_page", True)),
         "public_link_enabled":    bool(body.get("public_link_enabled", False)),
         "public_link_url":        body.get("public_link_url", "") or None,
@@ -814,7 +821,7 @@ def _update_host(host_id: str, body: dict) -> dict:
         return _json(404, {"error": "Host not found"})
     allowed = {
         "name", "url", "check_type", "check_interval_seconds", "monitor_tier_seconds", "timeout_seconds",
-        "enabled", "alert_enabled", "alert_sns_arn", "show_on_status_page",
+        "enabled", "alert_enabled", "alert_sns_arn", "alert_slack", "alert_webhook", "show_on_status_page",
         "public_link_enabled", "public_link_url", "expected_status_code", "tags", "target_regions",
     }
     updates = {k: v for k, v in body.items() if k in allowed}
@@ -973,6 +980,8 @@ def _update_settings(body: dict) -> dict:
         "notifications_quiet_hours_timezone", "notifications_quiet_hours_start",
         "notifications_quiet_hours_end", "notifications_sleep_until",
         "notifications_mute_during_maintenance",
+        "notifications_slack_enabled", "notifications_slack_webhook_url",
+        "notifications_webhook_enabled", "notifications_webhook_url", "notifications_webhook_secret",
         "custom_domain_name", "custom_domain_origin_url", "custom_domain_hosted_zone_name", "custom_domain_zone_id",
         "custom_domain_certificate_arn", "custom_domain_distribution_id",
         "custom_domain_distribution_domain_name", "custom_domain_distribution_status",
@@ -989,6 +998,11 @@ def _update_settings(body: dict) -> dict:
         except ZoneInfoNotFoundError:
             return _json(400, {"error": "Unknown display timezone. Use an IANA timezone like UTC, Asia/Jerusalem, or America/New_York."})
         updates["display_timezone"] = tz_name
+    for key in ("notifications_slack_webhook_url", "notifications_webhook_url"):
+        if key in updates:
+            updates[key] = str(updates[key] or "").strip()
+            if updates[key] and not updates[key].startswith("https://"):
+                return _json(400, {"error": f"{key} must be an https:// URL"})
     item = _load_settings_item()
     item.update(updates)
     _save_settings_item(item)
@@ -997,13 +1011,17 @@ def _update_settings(body: dict) -> dict:
     return _json(200, item)
 
 
+SECRET_SETTINGS = {"notifications_slack_webhook_url", "notifications_webhook_url", "notifications_webhook_secret"}
+
+
 def _load_settings_item() -> dict:
     return _db().Table(HOSTS_TABLE).get_item(Key={"host_id": "__settings__"}).get("Item", {"host_id": "__settings__"})
 
 
 def _save_settings_item(item: dict) -> None:
     payload = {"host_id": "__settings__", **{k: v for k, v in item.items() if k != "host_id"}}
-    _log_dynamodb_write("put_item", HOSTS_TABLE, key={"host_id": "__settings__"}, item=payload, context="settings_save")
+    logged = {k: ("***" if k in SECRET_SETTINGS and v else v) for k, v in payload.items()}
+    _log_dynamodb_write("put_item", HOSTS_TABLE, key={"host_id": "__settings__"}, item=logged, context="settings_save")
     _db().Table(HOSTS_TABLE).put_item(Item=payload)
 
 
@@ -1157,7 +1175,7 @@ def _apply_aggregate_updates(db, hosts: list[dict], result_rows: list[dict], run
             _log("info", "orchestration_aggregate_skipped_host_deleted", host_id=host["host_id"], run_id=run_id)
             continue
 
-        if host.get("alert_enabled") and host.get("alert_sns_arn"):
+        if _host_has_alerts(host):
             if aggregate_status == "down" and consecutive_down >= alert_threshold and prev_status != "down":
                 _send_alert(host, host_results, "DOWN")
             elif aggregate_status in ("up", "degraded") and prev_status == "down":
@@ -1377,9 +1395,13 @@ def _delete_legacy_history_host_summaries(db, max_delete: int = 25) -> int:
     return deleted
 
 
+def _host_has_alerts(host: dict) -> bool:
+    return bool((host.get("alert_enabled") and host.get("alert_sns_arn")) or host.get("alert_slack") or host.get("alert_webhook"))
+
+
 def _send_alert(host: dict, host_results: list[dict], event_type: str) -> None:
-    sns = _sns_client()
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    now = datetime.now(timezone.utc)
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S UTC")
     down_regions = [r["region"] for r in host_results if r.get("status") == "down"]
     degraded_regions = [r["region"] for r in host_results if r.get("status") == "degraded"]
     avg_latency = round(sum(r.get("latency_ms", 0) for r in host_results) / len(host_results)) if host_results else 0
@@ -1403,28 +1425,46 @@ def _send_alert(host: dict, host_results: list[dict], event_type: str) -> None:
             f"Time: {now_str}\n"
         )
 
-    try:
-        sns.publish(TopicArn=host["alert_sns_arn"], Subject=subject, Message=body)
-        _audit_event(
-            "sns_alert_publish",
-            actor="system",
-            host_id=host.get("host_id", ""),
-            host_name=host.get("name", ""),
-            alert_event_type=event_type,
-            topic_arn=host.get("alert_sns_arn", ""),
-        )
-        print(f"[alerts] sent {event_type} for {host['name']}")
-    except Exception as exc:
-        _audit_event(
-            "sns_alert_publish",
-            status="error",
-            actor="system",
-            host_id=host.get("host_id", ""),
-            host_name=host.get("name", ""),
-            alert_event_type=event_type,
-            error=str(exc),
-        )
-        print(f"[alerts] failed for {host['name']}: {exc}")
+    settings = _load_settings_item()
+    senders = []
+    if host.get("alert_enabled") and host.get("alert_sns_arn"):
+        senders.append(("sns", lambda: _sns_client().publish(TopicArn=host["alert_sns_arn"], Subject=subject, Message=body)))
+    if host.get("alert_slack") and settings.get("notifications_slack_enabled") and settings.get("notifications_slack_webhook_url"):
+        senders.append(("slack", lambda: _post_json(settings["notifications_slack_webhook_url"], {"text": f"*{subject}*\n{body}"})))
+    if host.get("alert_webhook") and settings.get("notifications_webhook_enabled") and settings.get("notifications_webhook_url"):
+        payload = {
+            "event": event_type,
+            "host_id": host.get("host_id", ""),
+            "name": host.get("name", ""),
+            "url": host.get("url", ""),
+            "time": now.isoformat(),
+            "subject": subject,
+            "message": body,
+            "regions": [
+                {k: r.get(k) for k in ("region", "status", "latency_ms", "status_code", "error")}
+                for r in host_results
+            ],
+        }
+        senders.append(("webhook", lambda: _post_json(settings["notifications_webhook_url"], payload, settings.get("notifications_webhook_secret", ""))))
+
+    for channel, send in senders:
+        audit = {"actor": "system", "host_id": host.get("host_id", ""), "host_name": host.get("name", ""), "alert_event_type": event_type, "channel": channel}
+        try:
+            send()
+            _audit_event("alert_sent", **audit)
+            print(f"[alerts] sent {event_type} for {host['name']} via {channel}")
+        except Exception as exc:
+            _audit_event("alert_sent", status="error", error=str(exc), **audit)
+            print(f"[alerts] {channel} failed for {host['name']}: {exc}")
+
+
+def _post_json(url: str, payload: dict, secret: str = "") -> None:
+    data = json.dumps(payload, default=str).encode()
+    headers = {"Content-Type": "application/json", "User-Agent": "UptimeMonitor/1.0"}
+    if secret:
+        headers["X-Uptime-Signature"] = "sha256=" + hmac.new(secret.encode(), data, hashlib.sha256).hexdigest()
+    with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers, method="POST"), timeout=5):
+        pass
 
 
 # ── Regions ───────────────────────────────────────────────────────────────────
@@ -1699,7 +1739,7 @@ def _get_management_summary() -> dict:
             "total": len(hosts),
             "enabled": len(enabled_hosts),
             "on_status_page": sum(1 for host in hosts if host.get("show_on_status_page", True)),
-            "alerts_enabled": sum(1 for host in hosts if host.get("alert_enabled")),
+            "alerts_enabled": sum(1 for host in hosts if _host_has_alerts(host)),
         },
         "retention_days": int(settings.get("retention_days", _SETTINGS_DEFAULTS["retention_days"])),
         "worker_regions": len(region_records),
@@ -2642,7 +2682,7 @@ def _cost_usage_snapshot(defaults: dict) -> dict:
             "hosts_total": len(host_rows),
             "hosts_enabled": len(enabled_hosts),
             "hosts_on_status_page": sum(1 for host in host_rows if host.get("show_on_status_page", True)),
-            "hosts_with_alerts": sum(1 for host in host_rows if host.get("alert_enabled")),
+            "hosts_with_alerts": sum(1 for host in host_rows if _host_has_alerts(host)),
             "probe_regions": len(regions),
             "lambda_functions": 1 + len(regions),
             "custom_domain_configured": bool(custom_domain.get("configured")),
@@ -4621,8 +4661,39 @@ strong{{color:#f8fafc}}
 <div id="pane-notifications" style="display:none">
   <h2>Notifications</h2>
   <p class="desc">
-    Configure the shared notification defaults for this deployment. Host-level SNS alert toggles still decide which hosts actually send transition alerts today.
+    Configure the alert channels and shared notification defaults for this deployment. Each host chooses which channels it alerts on.
   </p>
+  <div class="panel">
+    <h3 style="margin-top:0">Channels</h3>
+    <div class="form-group">
+      <label class="toggle"><input type="checkbox" id="n-slack-enabled" onchange="toggleChannelFields()"> Slack</label>
+    </div>
+    <div id="n-slack-group" style="display:none">
+      <div class="form-group">
+        <label>Slack Incoming Webhook URL</label>
+        <input id="n-slack-url" type="password" autocomplete="off" placeholder="https://hooks.slack.com/services/...">
+        <div class="hint">Create one under Slack &rarr; Apps &rarr; Incoming Webhooks; it posts to the channel you pick there.</div>
+      </div>
+    </div>
+    <div class="form-group">
+      <label class="toggle"><input type="checkbox" id="n-webhook-enabled" onchange="toggleChannelFields()"> Webhook</label>
+    </div>
+    <div id="n-webhook-group" style="display:none">
+      <div class="grid2">
+        <div class="form-group">
+          <label>Webhook URL</label>
+          <input id="n-webhook-url" type="password" autocomplete="off" placeholder="https://example.com/uptime-hook">
+          <div class="hint">Receives a JSON POST for each DOWN / RECOVERED event.</div>
+        </div>
+        <div class="form-group">
+          <label>Signing Secret (optional)</label>
+          <input id="n-webhook-secret" type="password" autocomplete="off">
+          <div class="hint">When set, requests carry <code>X-Uptime-Signature: sha256=&lt;HMAC of body&gt;</code>.</div>
+        </div>
+      </div>
+    </div>
+    <button class="btn btn-primary" onclick="saveNotificationSettings()">Save Channels</button>
+  </div>
   <div class="panel">
     <div class="grid2">
       <div class="form-group">
@@ -4679,7 +4750,7 @@ strong{{color:#f8fafc}}
       <label class="toggle"><input type="checkbox" id="n-maintenance-mute"> Mute notifications during maintenance</label>
     </div>
     <div class="tip">
-      Current behavior: transition alerts are already sent via each host's configured SNS topic. Delay, reminder cadence, quiet hours, sleep, and maintenance muting are stored here for the next alerting pass, but are not fully enforced by the backend yet.
+      Current behavior: transition alerts are sent to each host's selected channels (SNS topic, Slack, webhook). Delay, reminder cadence, quiet hours, sleep, and maintenance muting are stored here for the next alerting pass, but are not fully enforced by the backend yet.
     </div>
     <button class="btn btn-primary" onclick="saveNotificationSettings()">Save Notification Settings</button>
   </div>
@@ -5130,13 +5201,20 @@ aws secretsmanager put-secret-value \\
       <label class="toggle"><input type="checkbox" id="m-page" checked> Show on public status page</label>
     </div>
     <div class="form-group">
-      <label class="toggle"><input type="checkbox" id="m-alert" onchange="toggleSNS()"> Enable SNS alerts on state change</label>
+      <label class="toggle"><input type="checkbox" id="m-alert" onchange="toggleSNS()"> Alert via SNS</label>
     </div>
     <div id="m-sns-group" style="display:none">
       <div class="form-group">
         <label>SNS Topic ARN</label>
         <input id="m-sns" placeholder="arn:aws:sns:us-east-1:123456789012:my-alerts">
       </div>
+    </div>
+    <div class="form-group">
+      <label class="toggle"><input type="checkbox" id="m-alert-slack"> Alert via Slack</label>
+    </div>
+    <div class="form-group">
+      <label class="toggle"><input type="checkbox" id="m-alert-webhook"> Alert via Webhook</label>
+      <div class="hint">Slack and webhook destinations are set in the Notifications tab.</div>
     </div>
     <div class="form-group">
       <label class="toggle"><input type="checkbox" id="m-enabled" checked> Enabled</label>
@@ -5730,7 +5808,7 @@ async function loadHosts() {{
       <td>${{h.last_latency_ms != null ? h.last_latency_ms+' ms' : '—'}}</td>
       <td>${{renderSslCell(h)}}</td>
       <td style="text-align:center">${{h.show_on_status_page ? '✓' : '—'}}</td>
-      <td style="text-align:center">${{h.alert_enabled ? '✓' : '—'}}</td>
+      <td style="text-align:center">${{((h.alert_enabled && h.alert_sns_arn) || h.alert_slack || h.alert_webhook) ? '✓' : '—'}}</td>
       <td><div class="actions">
         <button class="btn btn-ghost btn-sm host-edit-btn" type="button" data-host-id="${{hostId}}">Edit</button>
         <button class="btn btn-ghost btn-sm host-check-btn" type="button" data-host-id="${{hostId}}">Check</button>
@@ -5894,6 +5972,8 @@ async function openAddHost() {{
   document.getElementById('m-page').checked = true;
   document.getElementById('m-public-link-enabled').checked = false;
   document.getElementById('m-alert').checked = false;
+  document.getElementById('m-alert-slack').checked = false;
+  document.getElementById('m-alert-webhook').checked = false;
   document.getElementById('m-enabled').checked = true;
   MODAL_REGION_SCOPE = 'all';
   MODAL_TARGET_REGIONS = [];
@@ -5918,6 +5998,8 @@ async function openEditHost(h) {{
   document.getElementById('m-public-link-enabled').checked = !!h.public_link_enabled;
   document.getElementById('m-public-link-url').value = h.public_link_url || '';
   document.getElementById('m-alert').checked = !!h.alert_enabled;
+  document.getElementById('m-alert-slack').checked = !!h.alert_slack;
+  document.getElementById('m-alert-webhook').checked = !!h.alert_webhook;
   document.getElementById('m-sns').value = h.alert_sns_arn || '';
   document.getElementById('m-enabled').checked = h.enabled !== false;
   const hasScopedRegions = Array.isArray(h.target_regions) && h.target_regions.length > 0;
@@ -5928,6 +6010,11 @@ async function openEditHost(h) {{
   document.getElementById('m-public-link-group').style.display = h.public_link_enabled ? '' : 'none';
   renderTargetRegions(h.target_regions || []);
   document.getElementById('host-modal').classList.add('open');
+}}
+
+function toggleChannelFields() {{
+  document.getElementById('n-slack-group').style.display = document.getElementById('n-slack-enabled').checked ? '' : 'none';
+  document.getElementById('n-webhook-group').style.display = document.getElementById('n-webhook-enabled').checked ? '' : 'none';
 }}
 
 function toggleSNS() {{
@@ -6002,6 +6089,8 @@ async function saveHost() {{
     public_link_url: document.getElementById('m-public-link-url').value,
     alert_enabled: document.getElementById('m-alert').checked,
     alert_sns_arn: document.getElementById('m-sns').value,
+    alert_slack: document.getElementById('m-alert-slack').checked,
+    alert_webhook: document.getElementById('m-alert-webhook').checked,
     enabled: document.getElementById('m-enabled').checked,
     target_regions: targets,
   }};
@@ -6383,6 +6472,12 @@ async function loadNotificationSettings() {{
   document.getElementById('n-quiet-end').value = s.notifications_quiet_hours_end || '';
   document.getElementById('n-sleep-until').value = s.notifications_sleep_until || '';
   document.getElementById('n-maintenance-mute').checked = s.notifications_mute_during_maintenance !== false;
+  document.getElementById('n-slack-enabled').checked = !!s.notifications_slack_enabled;
+  document.getElementById('n-slack-url').value = s.notifications_slack_webhook_url || '';
+  document.getElementById('n-webhook-enabled').checked = !!s.notifications_webhook_enabled;
+  document.getElementById('n-webhook-url').value = s.notifications_webhook_url || '';
+  document.getElementById('n-webhook-secret').value = s.notifications_webhook_secret || '';
+  toggleChannelFields();
   ['n-topic-arn','n-sender-label','n-delay','n-reminder','n-ttl','n-quiet-timezone','n-quiet-start','n-quiet-end','n-sleep-until'].forEach(id => {{
     const el = document.getElementById(id);
     if (el) el.disabled = false;
@@ -6402,6 +6497,11 @@ async function saveNotificationSettings() {{
     notifications_quiet_hours_end: document.getElementById('n-quiet-end').value,
     notifications_sleep_until: document.getElementById('n-sleep-until').value,
     notifications_mute_during_maintenance: document.getElementById('n-maintenance-mute').checked,
+    notifications_slack_enabled: document.getElementById('n-slack-enabled').checked,
+    notifications_slack_webhook_url: document.getElementById('n-slack-url').value,
+    notifications_webhook_enabled: document.getElementById('n-webhook-enabled').checked,
+    notifications_webhook_url: document.getElementById('n-webhook-url').value,
+    notifications_webhook_secret: document.getElementById('n-webhook-secret').value,
   }};
   const res = await api('/api/settings', {{method:'PUT', body:JSON.stringify(body)}});
   if (res.error) {{ toast(res.error, true); return; }}

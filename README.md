@@ -32,7 +32,7 @@ bootstrap path.
 - Status-page themes, brand name, logo, and title
 - Status-page maintenance notice and public subscribe links
 - Custom-domain deploy/destroy flow from the admin UI using CloudFront + ACM, with manual DNS record instructions
-- Per-host SNS alerts
+- Per-host alerts via SNS, Slack (incoming webhook) and a generic signed webhook
 - Admin notification settings for defaults, quiet hours, reminder cadence, sleep windows, and maintenance muting
 - Notification controls roadmap: recipient/channel routing, recurring reminders, snooze/delay, quiet hours, sleep windows, TTL where supported
 - Metrics roadmap: per-region uptime, host counts, runtime, RAM, execution counts, failures, and latency summaries
@@ -119,6 +119,23 @@ If the secret was auto-generated, the admin token is in the `password` field.
 
 Open `/admin` and enter the token there. The browser stores it for the current
 session and sends it as a bearer token to the admin API.
+
+## Alerts
+
+Each host picks its channels in the host editor: SNS (per-host topic ARN),
+Slack and Webhook. Slack and webhook destinations are set once in the admin
+Notifications tab. Alerts fire on confirmed DOWN and on RECOVERED.
+
+Webhook requests are a JSON POST:
+
+```json
+{"event": "DOWN", "host_id": "...", "name": "api", "url": "https://api.example.com",
+ "time": "2026-12-05T10:00:00+00:00", "subject": "[DOWN] api", "message": "...",
+ "regions": [{"region": "il-central-1", "status": "down", "latency_ms": 0, "status_code": 503, "error": "..."}]}
+```
+
+If a signing secret is set, verify `X-Uptime-Signature: sha256=<hex>` as
+HMAC-SHA256 of the raw request body with that secret.
 
 ## Cost
 
