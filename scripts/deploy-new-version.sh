@@ -79,7 +79,9 @@ render_progress() {
 }
 
 finish_progress_line() {
-  [[ "$INTERACTIVE" -eq 1 ]] && printf "\n"
+  if [[ "$INTERACTIVE" -eq 1 ]]; then
+    printf "\n"
+  fi
 }
 
 show_log_excerpt() {
