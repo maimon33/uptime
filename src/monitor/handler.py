@@ -54,8 +54,8 @@ def handler(event, context):
     db = _get_dynamodb()
     hosts_table = db.Table(HOSTS_TABLE)
     scan_kwargs = {
-        "FilterExpression": "enabled = :t AND host_id <> :s AND NOT begins_with(host_id, :r)",
-        "ExpressionAttributeValues": {":t": True, ":s": "__settings__", ":r": "__region__"},
+        "FilterExpression": "enabled = :t AND NOT begins_with(host_id, :p)",
+        "ExpressionAttributeValues": {":t": True, ":p": "__"},
     }
     resp = hosts_table.scan(**scan_kwargs)
     enabled_hosts = resp.get("Items", [])

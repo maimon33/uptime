@@ -28,7 +28,7 @@ Shared context for AI tools working on this repo. Keep it current.
 ## Conventions / decisions
 
 - Worker writes raw check rows; orchestrator (`_apply_aggregate_updates`) writes host aggregate status, and `_write_history_day_summary` writes per-day summary rows. Alerts are sent only by the orchestrator.
-- `uptime-hosts` table also holds `__settings__` and `__region__<name>` records; check history summaries live under `__history_summary__` in the checks table.
+- `uptime-hosts` table also holds `__settings__`, `__region__<name>` and `__audit__<time>#<id>` records (audit rows can carry `enabled`/`url`); the worker skips every `host_id` starting with `__`; check history summaries live under `__history_summary__` in the checks table.
 - Host status = majority of reporting regions: down only if more than half are down; a minority down is `degraded`.
 - Soft-fail: status flips to down and alerts only after `alert_after_consecutive_failures` (default 2) consecutive down runs. First confirmed down alerts even from `unknown`.
 - Admin auth: bearer token only (`Authorization` header); no `?key=` query auth. Query strings are not logged.
@@ -106,3 +106,7 @@ Shared context for AI tools working on this repo. Keep it current.
 - Decision (user): full stack deploys stay with humans. GitHub creates a change set, never executes it, and reports pending changes in the run summary and an admin banner.
 - Read-only toggling is not in GitHub: it needs `iam:PutRolePolicy` on the management role, which would let the workflow grant itself anything through that role.
 - `publish.yml` and `deploy.yml` share a concurrency group, so deploys no longer race CI on `staging/<sha>/`.
+
+### 2026-12-27 — Worker no longer probes audit records
+- The worker scan excluded only settings and region records, so audit rows with `enabled=true` were checked every minute (a removed host kept being probed). It now skips all `__` records; regression test added.
+- Follow-up: enable TTL on `uptime-hosts` so expired audit rows are removed.
