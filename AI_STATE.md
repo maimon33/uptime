@@ -109,4 +109,4 @@ Shared context for AI tools working on this repo. Keep it current.
 
 ### 2026-12-27 — Worker no longer probes audit records
 - The worker scan excluded only settings and region records, so audit rows with `enabled=true` were checked every minute (a removed host kept being probed). It now skips all `__` records; regression test added.
-- Follow-up: enable TTL on `uptime-hosts` so expired audit rows are removed.
+- Enabled TTL (`ttl`) on `uptime-hosts` in the template so expired audit rows are removed. Only audit and legacy `__history_day__` rows carry `ttl`; never write it on host, settings or region records.
